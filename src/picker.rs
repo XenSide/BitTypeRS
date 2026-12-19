@@ -204,6 +204,10 @@ impl View<'_> {
 }
 
 impl eframe::App for View<'_> {
+    fn raw_input_hook(&mut self, _: &egui::Context, raw: &mut egui::RawInput) {
+        win::typed_text(raw)
+    }
+
     fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
         [0.; 4]
     }
@@ -681,6 +685,7 @@ pub fn popup<A: eframe::App>(
                 fonts.families.get_mut(&egui::FontFamily::Proportional).unwrap().insert(0, "segoe".into());
                 cc.egui_ctx.set_fonts(fonts);
             }
+            win::capture_typing();
             let app = make(cc, hwnd, glass);
             cc.egui_ctx.send_viewport_cmd(ViewportCommand::Focus);
             Ok(Box::new(app))

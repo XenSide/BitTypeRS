@@ -270,3 +270,55 @@ pub fn process_running(name: &str) -> bool {
         found
     }
 }
+
+thread_local! {
+    static TYPED: std::cell::RefCell<Vec<u16>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+unsafe extern "system" fn on_message(code: i32, wp: usize, lp: isize) -> isize {
+    unsafe {
+        if code >= 0 && wp == PM_REMOVE as usize {
+            let msg = &*(lp as *const MSG);
+            if msg.message == WM_CHAR {
+                TYPED.with_borrow_mut(|t| t.push(msg.wParam as u16));
+            }
+        }
+        CallNextHookEx(std::ptr::null_mut(), code, wp, lp)
+    }
+}
+
+/// Records the characters Windows produces on this thread (WM_CHAR), after its own
+/// handling of AltGr and dead keys. Call once on the window's thread.
+pub fn capture_typing() {
+    unsafe { SetWindowsHookExW(WH_GETMESSAGE, Some(on_message), std::ptr::null_mut(), GetCurrentThreadId()) };
+}
+
+/// Swaps egui's text input for what Windows typed. egui drops every character typed
+/// while Ctrl is down, and AltGr is Ctrl+Alt on Windows, so "@", "#", "€" or "ß" went
+/// missing and a master password containing one never matched.
+pub fn typed_text(raw: &mut eframe::egui::RawInput) {
+    let units = TYPED.take();
+    raw.events.retain(|e| !matches!(e, eframe::egui::Event::Text(_)));
+    let text = text_from_units(&units);
+    if !text.is_empty() {
+        raw.events.push(eframe::egui::Event::Text(text));
+    }
+}
+
+fn text_from_units(units: &[u16]) -> String {
+    char::decode_utf16(units.iter().copied())
+        .filter_map(Result::ok)
+        .filter(|c| !c.is_control())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn keeps_printable_characters_only() {
+        // "a@é😀", then backspace, Ctrl+V and Enter as WM_CHAR sends them.
+        let mut units: Vec<u16> = "a@é😀".encode_utf16().collect();
+        units.extend([0x08, 0x16, 0x0d]);
+        assert_eq!(super::text_from_units(&units), "a@é😀");
+    }
+}

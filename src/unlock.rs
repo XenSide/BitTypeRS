@@ -72,6 +72,10 @@ impl Drop for Prompt {
 }
 
 impl eframe::App for Prompt {
+    fn raw_input_hook(&mut self, _: &egui::Context, raw: &mut egui::RawInput) {
+        crate::win::typed_text(raw)
+    }
+
     fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
         [0.; 4]
     }

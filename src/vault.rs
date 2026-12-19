@@ -285,7 +285,10 @@ impl Vault {
             }
             let reason = String::from_utf8_lossy(&out.stderr);
             problem = match reason.trim() {
-                r if r.to_lowercase().contains("invalid master password") => "Wrong master password. Try again.".into(),
+                // The CLI reports a wrong password as a failed decryption.
+                r if r.to_lowercase().contains("invalid master password") || r.contains("decryption operation failed") => {
+                    "Wrong master password. Try again.".into()
+                }
                 "" => "Unlock failed. Try again.".into(),
                 r => r.lines().next().unwrap_or(r).chars().take(90).collect(),
             };
