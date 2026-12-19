@@ -89,7 +89,11 @@ try {
     $label,$title,$search,$action,$expectedA,$expectedB=$case
     $form.Text=$title
     Focus-Form
-    $null=Open-Picker $label
+    $current=Open-Picker $label
+    if($label -eq 'username only'){ $usernamePicker=$current }
+    if($label -eq 'password only' -and $current -ne $usernamePicker){
+        throw 'The password step did not reuse the username picker'
+    }
     if($search){Send-PickerInput $search}
     Send-PickerInput $action
     Wait-UI 1500

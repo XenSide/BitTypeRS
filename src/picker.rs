@@ -255,6 +255,11 @@ impl eframe::App for View<'_> {
             (inbox.aim.take(), inbox.entries.take(), inbox.gone)
         };
         if gone {
+            // eframe cannot finish a close cycle on a hidden HWND. If the
+            // parent disappeared, there is no UI or pending result to save.
+            if self.parked {
+                std::process::exit(0);
+            }
             ctx.send_viewport_cmd(ViewportCommand::Close);
             return;
         }
