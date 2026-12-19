@@ -64,10 +64,6 @@ pub struct Entry {
     pub totp: bool,
 }
 
-pub fn has(text: &str, part: &str) -> bool {
-    !part.trim().is_empty() && text.to_lowercase().contains(&part.to_lowercase())
-}
-
 pub fn association(rule: &str, title: &str) -> bool {
     if rule.is_empty() || rule.len() > 512 {
         return false;

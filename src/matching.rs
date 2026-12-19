@@ -1,8 +1,15 @@
-use crate::vault::{Entry,association,has};
+use crate::vault::{Entry,association};
 use strsim::damerau_levenshtein;
 
 fn tokens(text:&str)->impl Iterator<Item=&str> {
     text.split(|c:char|!c.is_alphanumeric()).filter(|t|!t.is_empty())
+}
+
+/// Whole words only: "EA" must not match the "ea" inside "Steam".
+fn phrase(text:&str,part:&str)->bool{
+    let part:Vec<_>=tokens(part).collect();
+    let text:Vec<_>=tokens(text).collect();
+    !part.is_empty() && text.windows(part.len()).any(|w|w==part.as_slice())
 }
 
 fn near(a:&str,b:&str)->bool{
@@ -33,12 +40,14 @@ impl Window{
     }
     fn score(&self,e:&Entry)->u8{
         if e.rules.iter().any(|r|association(r,&self.title)) || e.uris.iter().any(|u|{
-            u.strip_prefix("apptitle://").is_some_and(|t|has(&self.title,t)) ||
+            u.strip_prefix("apptitle://").is_some_and(|t|phrase(&self.title,&t.to_lowercase())) ||
             u.strip_prefix("desktopapp://").is_some_and(|s|!s.is_empty() && s.eq_ignore_ascii_case(&self.exe))
         }){return 100}
         let name=e.name.to_lowercase();
         let stem=self.exe.strip_suffix(".exe").unwrap_or(&self.exe);
-        if !name.is_empty() && (name==self.exe || name==stem || self.title.contains(&name)){return 95}
+        // The whole title or program named exactly like the login beats the name appearing in it.
+        if !name.is_empty() && (name==self.title.trim() || name==self.exe || name==stem){return 97}
+        if phrase(&self.title,&name){return 95}
         let mut score=0;
         for term in tokens(&name).chain(e.host.as_deref().into_iter().flat_map(tokens)).filter(|s|distinctive(s)){
             for word in &self.words{
@@ -49,7 +58,8 @@ impl Window{
         }
         for uri in &e.uris{
             if uri.starts_with("apptitle://") || uri.starts_with("desktopapp://"){continue}
-            if has(&self.title,uri) || url::Url::parse(uri).ok().and_then(|u|u.host_str().map(|h|has(&self.title,h))).unwrap_or(false){return 95}
+            let host=url::Url::parse(uri).ok().and_then(|u|u.host_str().map(str::to_lowercase));
+            if host.is_some_and(|h|phrase(&self.title,h.strip_prefix("www.").unwrap_or(&h))){return 95}
         }
         score
     }
@@ -85,5 +95,20 @@ mod tests{
         assert!(Window::new("Sign in","Amazon.exe").score(&entry)>0);
         assert_eq!(Window::new("Other account - Mozilla Firefox","firefox.exe").score(&entry),0);
         assert!(search(&entry,"amzaon"));
+    }
+    #[test] fn whole_words_rank_first(){
+        let mut entries=crate::vault::demo_entries().unwrap();
+        entries.truncate(2);
+        for (e,name) in entries.iter_mut().zip(["EA","Steam"]){
+            e.name=name.into();
+            e.host=None;
+            e.uris=vec![format!("apptitle://{name}")];
+        }
+        let window=Window::new("Steam","steamwebhelper.exe");
+        assert_eq!(window.ranked(&entries),vec![1]);
+        entries[0].uris.clear();
+        entries[1].uris.clear();
+        assert_eq!(window.ranked(&entries),vec![1]);
+        assert!(phrase("battle.net login","battle.net") && !phrase("steam","ea"));
     }
 }
