@@ -21,7 +21,7 @@ use std::{
 use windows_sys::Win32::{
     Foundation::HWND,
     System::Threading::CREATE_NO_WINDOW,
-    UI::WindowsAndMessaging::{AllowSetForegroundWindow, PostMessageW, SetForegroundWindow, ShowWindow, SW_HIDE, SW_SHOWNOACTIVATE},
+    UI::WindowsAndMessaging::{AllowSetForegroundWindow, PostMessageW, SetForegroundWindow, ShowWindow, WM_PAINT, SW_HIDE, SW_SHOWNOACTIVATE},
 };
 
 pub(crate) const WIDTH: f32 = 640.;
@@ -182,7 +182,7 @@ struct Inbox {
     aim: Option<Aim>,
     entries: Option<Vec<Entry>>,
     gone: bool,
-    ui: Option<egui::Context>,
+    hwnd: usize,
 }
 
 /// Startup timing for the log: process start, then window ready.
@@ -639,6 +639,12 @@ impl View<'_> {
             let pick = Pick { id: e.id.clone(), template: action.unwrap_or(&e.template).into(), seq: self.aim.seq };
             if let Ok(line) = serde_json::to_string(&pick) {
                 // Hide before notifying the parent so focus can return immediately.
+                // A retarget may already be queued while this frame is drawing.
+                let pending = self.inbox.lock().unwrap();
+                if pending.gone || pending.aim.as_ref().is_some_and(|a| a.seq != self.aim.seq) {
+                    return;
+                }
+                drop(pending);
                 self.parked = true;
                 self.query.clear();
                 self.icons.attach(None);
@@ -673,8 +679,10 @@ pub fn child() -> Result<(), String> {
                 inbox.aim = update.aim.or(inbox.aim.take());
                 inbox.entries = update.entries.or(inbox.entries.take());
             }
-            if let Some(ctx) = &inbox.ui {
-                ctx.request_repaint();
+            // A hidden HWND gets no automatic paint events. Wake the UI thread
+            // explicitly so it can re-centre the window before showing it.
+            if inbox.hwnd != 0 {
+                unsafe { PostMessageW(inbox.hwnd as HWND, WM_PAINT, 0, 0) };
             }
             if inbox.gone {
                 return;
@@ -706,7 +714,7 @@ pub fn child() -> Result<(), String> {
     popup([WIDTH, view.current_height], window, height(MAX_ROWS), |cc, hwnd, glass| {
         view.hwnd = hwnd;
         view.glass = glass;
-        inbox.lock().unwrap().ui = Some(cc.egui_ctx.clone());
+        inbox.lock().unwrap().hwnd = hwnd as usize;
         icons.attach(Some(cc.egui_ctx.clone()));
         view
     })
