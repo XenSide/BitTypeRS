@@ -24,16 +24,16 @@ use windows_sys::Win32::{
     UI::WindowsAndMessaging::{AllowSetForegroundWindow, PostMessageW, SetForegroundWindow},
 };
 
-const WIDTH: f32 = 640.;
-const HEADER: f32 = 58.;
-const SECTION: f32 = 30.;
+pub(crate) const WIDTH: f32 = 640.;
+pub(crate) const HEADER: f32 = 58.;
+pub(crate) const SECTION: f32 = 30.;
 const ROW: f32 = 38.;
-const FOOTER: f32 = 50.;
+pub(crate) const FOOTER: f32 = 50.;
 const MAX_ROWS: usize = 8;
-const INK: Color = Color::from_rgb(238, 238, 240);
-const MUTED: Color = Color::from_rgb(158, 158, 163);
-const DIM: Color = Color::from_rgb(118, 118, 124);
-const HAIRLINE: Color = Color::from_rgba_premultiplied(18, 18, 18, 18);
+pub(crate) const INK: Color = Color::from_rgb(238, 238, 240);
+pub(crate) const MUTED: Color = Color::from_rgb(158, 158, 163);
+pub(crate) const DIM: Color = Color::from_rgb(118, 118, 124);
+pub(crate) const HAIRLINE: Color = Color::from_rgba_premultiplied(18, 18, 18, 18);
 
 fn height(count: usize) -> f32 {
     HEADER + SECTION + ROW * count.clamp(1, MAX_ROWS) as f32 + FOOTER
@@ -272,7 +272,7 @@ impl eframe::App for View<'_> {
 
 /// Lay out one line and return it with the box of its visible pixels. egui centres the
 /// line box, which includes ascent and descent, so capitals and digits sit off-centre.
-fn ink(p: &Painter, value: &str, size: f32, color: Color) -> (Arc<egui::Galley>, Rect) {
+pub(crate) fn ink(p: &Painter, value: &str, size: f32, color: Color) -> (Arc<egui::Galley>, Rect) {
     let galley = p.layout_no_wrap(value.into(), FontId::proportional(size), color);
     let mut ink = Rect::NOTHING;
     for row in &galley.rows {
@@ -286,7 +286,7 @@ fn ink(p: &Painter, value: &str, size: f32, color: Color) -> (Arc<egui::Galley>,
     (galley, ink)
 }
 
-fn centered(p: &Painter, center: Pos2, value: &str, size: f32, color: Color) {
+pub(crate) fn centered(p: &Painter, center: Pos2, value: &str, size: f32, color: Color) {
     let (galley, ink) = ink(p, value, size, color);
     if ink.is_positive() {
         p.galley(center - ink.center().to_vec2(), galley, color);
@@ -294,7 +294,7 @@ fn centered(p: &Painter, center: Pos2, value: &str, size: f32, color: Color) {
 }
 
 /// Left-aligned, vertically centred on the ink, cut at `width`. Returns the used width.
-fn text(p: &Painter, rect: Rect, value: &str, size: f32, color: Color) -> f32 {
+pub(crate) fn text(p: &Painter, rect: Rect, value: &str, size: f32, color: Color) -> f32 {
     let mut job =
         egui::text::LayoutJob::simple_singleline(value.into(), FontId::proportional(size), color);
     job.wrap.max_width = rect.width().max(0.);
@@ -314,19 +314,19 @@ fn text(p: &Painter, rect: Rect, value: &str, size: f32, color: Color) -> f32 {
     width
 }
 
-fn chip_width(p: &Painter, label: &str) -> f32 {
+pub(crate) fn chip_width(p: &Painter, label: &str) -> f32 {
     ink(p, label, 11., INK).0.size().x + 12.
 }
 
 /// A keycap: the shortcut for the label beside it.
-fn chip(p: &Painter, rect: Rect, label: &str) {
+pub(crate) fn chip(p: &Painter, rect: Rect, label: &str) {
     p.rect_filled(rect, 4., Color::from_white_alpha(16));
     p.rect_stroke(rect, 4., Stroke::new(1., Color::from_white_alpha(26)), egui::StrokeKind::Inside);
     centered(p, rect.center(), label, 11., MUTED);
 }
 
 /// Right-aligned single line; returns its left edge.
-fn text_right(p: &Painter, rect: Rect, value: &str, size: f32, color: Color) -> f32 {
+pub(crate) fn text_right(p: &Painter, rect: Rect, value: &str, size: f32, color: Color) -> f32 {
     let width = ink(p, value, size, color).0.size().x.min(rect.width());
     text(p, Rect::from_min_max(pos2(rect.right() - width, rect.top()), rect.max), value, size, color);
     rect.right() - width
@@ -386,7 +386,7 @@ fn row(
 }
 
 // DWM clips the window to rounded corners; this tint and sheen only colour the inside.
-fn backdrop(p: &Painter, area: Rect, glass: bool) {
+pub(crate) fn backdrop(p: &Painter, area: Rect, glass: bool) {
     let tint = if glass {
         Color::from_rgba_unmultiplied(16, 16, 17, 150)
     } else {
@@ -623,9 +623,26 @@ pub fn child() -> Result<(), String> {
     };
     view.retarget(aim);
     view.current_height = height(if view.all { view.entries.len() } else { view.matches.len() });
+    popup([WIDTH, view.current_height], window, height(MAX_ROWS), |cc, hwnd, glass| {
+        view.hwnd = hwnd;
+        view.glass = glass;
+        inbox.lock().unwrap().ui = Some(cc.egui_ctx.clone());
+        icons.attach(Some(cc.egui_ctx.clone()));
+        view
+    })
+}
+
+/// Opens one frameless, always-on-top glass window centred on `near`'s monitor and runs
+/// `app` in it until it closes. Shared by the picker and the unlock prompt.
+pub fn popup<A: eframe::App>(
+    size: [f32; 2],
+    near: HWND,
+    max_height: f32,
+    make: impl FnOnce(&eframe::CreationContext, HWND, bool) -> A,
+) -> Result<(), String> {
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([WIDTH, view.current_height])
+            .with_inner_size(size)
             .with_decorations(false)
             .with_transparent(true)
             .with_resizable(false)
@@ -641,12 +658,13 @@ pub fn child() -> Result<(), String> {
         "BitTypeRS",
         opts,
         Box::new(|cc| {
+            let (mut hwnd, mut glass) = (std::ptr::null_mut(), false);
             if let Ok(RawWindowHandle::Win32(h)) = cc.window_handle().map(|h| h.as_raw()) {
-                view.hwnd = h.hwnd.get() as HWND;
-                view.glass = win::style_popup(view.hwnd);
+                hwnd = h.hwnd.get() as HWND;
+                glass = win::style_popup(hwnd);
                 // eframe shows the window after the first frame, so it never appears off-centre.
-                win::center(view.hwnd, window, height(MAX_ROWS));
-                unsafe { SetForegroundWindow(view.hwnd) };
+                win::center(hwnd, near, max_height);
+                unsafe { SetForegroundWindow(hwnd) };
             }
             let mut visuals = egui::Visuals::dark();
             visuals.selection.bg_fill = Color::from_rgb(65, 82, 123);
@@ -660,10 +678,9 @@ pub fn child() -> Result<(), String> {
                 fonts.families.get_mut(&egui::FontFamily::Proportional).unwrap().insert(0, "segoe".into());
                 cc.egui_ctx.set_fonts(fonts);
             }
-            inbox.lock().unwrap().ui = Some(cc.egui_ctx.clone());
-            icons.attach(Some(cc.egui_ctx.clone()));
+            let app = make(cc, hwnd, glass);
             cc.egui_ctx.send_viewport_cmd(ViewportCommand::Focus);
-            Ok(Box::new(view))
+            Ok(Box::new(app))
         }),
     )
     .map_err(|e| e.to_string())

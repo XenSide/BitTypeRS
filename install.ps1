@@ -43,6 +43,13 @@ try {
     }
     $status = & $cli status --nointeraction | ConvertFrom-Json
     if (!$status.serverUrl) { throw 'Pass -Server https://your.vault on the first install.' }
+    if ($status.status -eq 'unauthenticated') {
+        # One-time sign-in, here in a real console so two-step login prompts work.
+        # The CLI prompts on stderr; the session key on stdout is discarded and locked.
+        Write-Output "Sign in to $($status.serverUrl) for BitTypeRS:"
+        & $cli login --raw | Out-Null
+        & $cli lock | Out-Null
+    }
     Get-Process bittypers -ErrorAction SilentlyContinue | Stop-Process
     Copy-Item .\target\release\bittypers.exe $app -Force
     $shell = New-Object -ComObject WScript.Shell

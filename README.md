@@ -62,7 +62,7 @@ pwsh -NoProfile -File .\install.ps1 -Server https://vault.example.com
 
 The script builds BitTypeRS and installs it to `%LOCALAPPDATA%\Programs\BitTypeRS` with a Start menu shortcut. It also downloads the official Bitwarden CLI 2026.11.2 and refuses to continue unless both its SHA-256 and its Authenticode signature check out. If your server uses a certificate from a private CA, add `-RootCertificate path\to\ca.cer`. The CLI runs on Node.js, which ignores the Windows certificate store.
 
-Start **BitTypeRS** from the Start menu. A console window opens with the official CLI prompt: sign in the first time, unlock after that. The console closes once the vault is unlocked, and the key icon's tooltip in the notification area switches from locked to ready.
+On the first install the script signs you in to the CLI in its own console, including two-step login. Start **BitTypeRS** from the Start menu and type your master password in the unlock prompt. BitTypeRS passes it to `bw unlock --passwordenv` for that one CLI process and then forgets it.
 
 KeePassXC registers Ctrl+Shift+K for its own auto-type. Close KeePassXC or change its shortcut, otherwise BitTypeRS refuses to start and says which shortcut is taken.
 

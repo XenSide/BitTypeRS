@@ -1,8 +1,7 @@
 use crate::sequence::{Action, DEFAULT};
 use regex::RegexBuilder;
 use std::os::windows::process::CommandExt;
-use windows_sys::Win32::System::{Console::{AllocConsole,FreeConsole,GetConsoleWindow},Threading::CREATE_NO_WINDOW};
-use windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
+use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 use serde::Deserialize;
 use std::{
     path::PathBuf,
@@ -228,34 +227,37 @@ impl Vault {
             return Err("Expected an HTTPS vault server.".into());
         }
         v.server = server.trim_end_matches('/').into();
-        // An interactive console exists only for the official CLI prompt.
-        let prompt = unsafe { AllocConsole() != 0 };
-        // Bring the prompt forward: it is the only way to unlock, and a console opened
-        // behind other windows looks like the shortcut does nothing.
-        unsafe { SetForegroundWindow(GetConsoleWindow()) };
-        println!("BitTypeRS  -  {}",uri.host_str().unwrap_or_default());
-        let action = if status["status"] == "unauthenticated" {
-            println!("Sign in using the Bitwarden CLI.");
-            "login"
-        } else {
-            println!("Unlock the Bitwarden CLI.");
-            "unlock"
-        };
-        // CLI prompts use stderr. Keep its raw response off the console.
-        let out = v
-            .command()
-            .args([action, "--raw"])
-            .stdin(Stdio::from(std::fs::File::open("CONIN$").map_err(|_|"Could not open console input")?))
-            .stderr(Stdio::from(std::fs::OpenOptions::new().write(true).open("CONOUT$").map_err(|_|"Could not open console output")?))
-            .stdout(Stdio::piped())
-            .output()
-            .map_err(|_| "Could not launch unlock")?;
-        if prompt {unsafe{FreeConsole();}}
-        let data = Zeroizing::new(out.stdout);
-        if !out.status.success() {
-            return Err("Sign-in or unlock cancelled or failed.".into());
+        if status["status"] == "unauthenticated" {
+            return Err("Sign in once with install.ps1, then start BitTypeRS again.".into());
         }
-        let key = std::str::from_utf8(&data)
+        let email = status["userEmail"].as_str().unwrap_or_default().to_owned();
+        let host = uri.host_str().unwrap_or_default().to_owned();
+        let mut problem = String::new();
+        let session = loop {
+            // An empty error means the user cancelled; the caller shows nothing.
+            let password = crate::unlock::ask(&email, &host, &problem)?.ok_or_else(String::new)?;
+            let out = v
+                .command()
+                .args(["unlock", "--raw", "--nointeraction", "--passwordenv", "BITTYPERS_PASSWORD"])
+                .env("BITTYPERS_PASSWORD", password.as_str())
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .output()
+                .map_err(|_| "Cannot start bw.exe beside bittypers.exe")?;
+            let data = Zeroizing::new(out.stdout);
+            if out.status.success() {
+                break data;
+            }
+            let reason = String::from_utf8_lossy(&out.stderr);
+            problem = match reason.trim() {
+                r if r.to_lowercase().contains("invalid master password") => "Wrong master password. Try again.".into(),
+                "" => "Unlock failed. Try again.".into(),
+                r => r.lines().next().unwrap_or(r).chars().take(90).collect(),
+            };
+        };
+        let key = std::str::from_utf8(&session)
             .map_err(|_| "Unexpected CLI output")?
             .trim()
             .rsplit(['\r', '\n'])

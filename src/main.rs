@@ -4,6 +4,7 @@ mod matching;
 mod picker;
 mod sequence;
 mod tray;
+mod unlock;
 mod vault;
 mod win;
 
@@ -12,10 +13,10 @@ use tray::Event;
 use vault::Vault;
 
 fn main() {
-    let result = if std::env::args().any(|a| a == "--picker") {
-        picker::child()
-    } else {
-        run()
+    let result = match std::env::args().nth(1).as_deref() {
+        Some("--picker") => picker::child(),
+        Some("--unlock") => unlock::child(),
+        _ => run(),
     };
     if let Err(message) = result {
         report(&message);
@@ -123,8 +124,11 @@ fn serve(
 }
 
 fn report(message: &str) {
+    if message.is_empty() {
+        return;
+    }
     eprintln!("{message}");
-    if !std::env::args().any(|a| a == "--demo" || a == "--picker") {
+    if !std::env::args().any(|a| a == "--demo" || a == "--picker" || a == "--unlock") {
         let text: Vec<u16> = message.encode_utf16().chain([0]).collect();
         unsafe {
             windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW(
