@@ -6,6 +6,9 @@ use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 static START: OnceLock<Instant> = OnceLock::new();
 
 pub fn line(text: &str) {
+    if cfg!(test) {
+        return;
+    }
     let since = START.get_or_init(Instant::now).elapsed().as_millis();
     let Some(dir) = std::env::var_os("LOCALAPPDATA") else { return };
     let path = PathBuf::from(dir).join(r"BitTypeRS\bittypers.log");
@@ -16,12 +19,14 @@ pub fn line(text: &str) {
     unsafe { GetLocalTime(&mut now) };
     let role = std::env::args().nth(1).filter(|a| a.starts_with("--")).unwrap_or_else(|| "--tray".into());
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
-        let _ = writeln!(
-            file,
-            "{}-{:02}-{:02} {:02}:{:02}:{:02}.{:03} {} {:>6} {:>7} ms  {text}",
+        // One write per line, so lines from parallel threads never interleave.
+        let line = format!(
+            "{}-{:02}-{:02} {:02}:{:02}:{:02}.{:03} {} {:>6} {:>7} ms  {text}
+",
             now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond, now.wMilliseconds,
             &role[2..], std::process::id(), since,
         );
+        let _ = file.write_all(line.as_bytes());
     }
 }
 
