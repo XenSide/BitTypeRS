@@ -117,9 +117,10 @@ cargo test --release --locked
 cargo build --release --locked
 pwsh -NoProfile -File .\tests\windows-smoke.ps1
 pwsh -NoProfile -File .\tests\perf.ps1
+pwsh -NoProfile -File .\tests\typing.ps1
 ```
 
-`tests\perf.ps1` is the performance regression test. It checks idle CPU and memory, the time from shortcut to picker, CPU per keypress and memory after closing, each against a limit. `cargo test` also checks that the CLI calls of an unlock run in parallel, using a fake CLI from `examples/fake_bw.rs`. Both UI scripts skip themselves while a fullscreen app such as a game has focus.
+`tests\perf.ps1` is the performance regression test. It checks idle CPU and memory, the time from shortcut to picker, CPU per keypress and memory after closing, each against a limit. `cargo test` also checks that the CLI calls of an unlock run in parallel, using a fake CLI from `examples/fake_bw.rs`. Both UI scripts skip themselves while a fullscreen app such as a game has focus. `tests\typing.ps1` checks that the master password prompt keeps AltGr and dead-key characters such as `@`, `#`, `€` and `é`. It never takes the focus.
 
 BitTypeRS writes timings, errors and crashes to `%LOCALAPPDATA%\BitTypeRS\bittypers.log`. It never logs passwords, logins or window titles.
 
