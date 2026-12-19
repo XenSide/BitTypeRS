@@ -27,10 +27,23 @@ fn main() {
 fn run() -> Result<(), String> {
     let demo = std::env::args().any(|a| a == "--demo");
     let tray = tray::Tray::new()?;
-    // A hotkey pressed while locked unlocks first, then opens the picker for that window.
+    // Start locked and unlock on the first shortcut, when the desktop app is most likely
+    // unlocked too. That hotkey's window then gets the picker right after unlocking.
     let mut pending = None;
+    let mut waiting = !demo;
     loop {
         tray.set_locked(true);
+        while waiting {
+            match tray.wait() {
+                Event::Open => {
+                    pending = tray.target();
+                    waiting = false;
+                }
+                Event::Quit => return Ok(()),
+                _ => {}
+            }
+        }
+        waiting = true;
         match Vault::open(demo).and_then(|v| Ok((v.list()?, v))) {
             Ok((entries, vault)) => {
                 let quit = serve(&tray, &vault, &entries, pending.take());
@@ -40,17 +53,6 @@ fn run() -> Result<(), String> {
                 }
             }
             Err(e) => report(&e),
-        }
-        tray.set_locked(true);
-        loop {
-            match tray.wait() {
-                Event::Open => {
-                    pending = tray.target();
-                    break;
-                }
-                Event::Quit => return Ok(()),
-                _ => {}
-            }
         }
     }
 }

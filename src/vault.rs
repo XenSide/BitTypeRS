@@ -1,7 +1,10 @@
 use crate::sequence::{Action, DEFAULT};
 use regex::RegexBuilder;
 use std::os::windows::process::CommandExt;
-use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+use windows_sys::Win32::{
+    Foundation::CloseHandle,
+    System::Threading::{CREATE_NO_WINDOW, OpenProcess, PROCESS_TERMINATE, TerminateProcess},
+};
 use serde::Deserialize;
 use std::{
     path::PathBuf,
@@ -233,7 +236,11 @@ impl Vault {
         let email = status["userEmail"].as_str().unwrap_or_default().to_owned();
         let host = uri.host_str().unwrap_or_default().to_owned();
         let mut problem = String::new();
+        let mut desktop = v.unlock_with_desktop();
         let session = loop {
+            if let Some(key) = desktop.take() {
+                break key;
+            }
             // An empty error means the user cancelled; the caller shows nothing.
             let password = crate::unlock::ask(&email, &host, &problem)?.ok_or_else(String::new)?;
             let out = v
@@ -273,6 +280,50 @@ impl Vault {
         v.session.push_str(key);
         v.read(&["sync"])?;
         Ok(v)
+    }
+    /// Asks the unlocked Bitwarden desktop app for the key, the way `bw unlock` does when it
+    /// gets no password: the desktop confirms with Windows Hello and answers over its IPC.
+    /// When the desktop cannot help, the CLI falls back to its own password prompt; that
+    /// prompt is the signal to stop and show ours.
+    fn unlock_with_desktop(&self) -> Option<Zeroizing<Vec<u8>>> {
+        let local = std::env::var_os("LOCALAPPDATA")?;
+        if !PathBuf::from(local).join(r"Programs\Bitwarden\desktop_proxy.exe").is_file() {
+            return None;
+        }
+        let mut child = self
+            .command()
+            .args(["unlock", "--raw"])
+            .env_remove("BW_NOINTERACTION")
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .ok()?;
+        let pid = child.id();
+        let mut stderr = child.stderr.take()?;
+        let watcher = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            let mut buffer = [0; 256];
+            while let Ok(n @ 1..) = std::io::Read::read(&mut stderr, &mut buffer) {
+                seen.extend_from_slice(&buffer[..n]);
+                if seen.windows(15).any(|w| w == b"Master password") {
+                    // Event-driven: the CLI printed its prompt, so the desktop said no.
+                    unsafe {
+                        let process = OpenProcess(PROCESS_TERMINATE, 0, pid);
+                        if !process.is_null() {
+                            TerminateProcess(process, 1);
+                            CloseHandle(process);
+                        }
+                    }
+                    return;
+                }
+            }
+        });
+        let out = child.wait_with_output().ok()?;
+        let _ = watcher.join();
+        let key = Zeroizing::new(out.stdout);
+        out.status.success().then_some(key)
     }
     /// Vaultwarden and Bitwarden serve site icons at {server}/icons/{domain}/icon.png.
     pub fn icon_base(&self) -> String {

@@ -62,7 +62,13 @@ pwsh -NoProfile -File .\install.ps1 -Server https://vault.example.com
 
 The script builds BitTypeRS and installs it to `%LOCALAPPDATA%\Programs\BitTypeRS` with a Start menu shortcut. It also downloads the official Bitwarden CLI 2026.11.2 and refuses to continue unless both its SHA-256 and its Authenticode signature check out. If your server uses a certificate from a private CA, add `-RootCertificate path\to\ca.cer`. The CLI runs on Node.js, which ignores the Windows certificate store.
 
-On the first install the script signs you in to the CLI in its own console, including two-step login. Start **BitTypeRS** from the Start menu and type your master password in the unlock prompt. BitTypeRS passes it to `bw unlock --passwordenv` for that one CLI process and then forgets it.
+On the first install the script signs you in to the CLI in its own console, including two-step login. Start **BitTypeRS** from the Start menu. It starts locked and unlocks on the first Ctrl+Shift+K.
+
+### Unlocking through the Bitwarden desktop app
+
+If the Bitwarden desktop app is installed, unlocked and has **Unlock with Windows Hello** turned on, BitTypeRS unlocks through it: Windows Hello asks for your fingerprint, face or PIN and the desktop app hands the key over its local IPC, the same way `bw unlock` does without a password. Bitwarden only shares the key after that Windows Hello check, so there is no fully silent hand-off.
+
+Otherwise BitTypeRS shows its own master password prompt and passes the password to `bw unlock --passwordenv` for that one CLI process, then forgets it.
 
 KeePassXC registers Ctrl+Shift+K for its own auto-type. Close KeePassXC or change its shortcut, otherwise BitTypeRS refuses to start and says which shortcut is taken.
 
@@ -74,7 +80,7 @@ BitTypeRS uses its own CLI profile, separate from the Bitwarden desktop app, so 
 - when you lock Windows, disconnect a remote session or put the PC to sleep,
 - when you press Ctrl+Alt+Shift+L or choose **Lock** in the tray menu.
 
-Locking runs `bw lock` and forgets the login list and the per-app memory. The tray icon stays. The next Ctrl+Shift+K asks you to unlock, then opens the picker for the window you were in. **Quit** in the tray menu locks and exits.
+Locking runs `bw lock` and forgets the login list and the per-app memory. The tray icon stays. The next Ctrl+Shift+K unlocks again, through the desktop app when it can, then opens the picker for the window you were in. **Quit** in the tray menu locks and exits.
 
 ## Performance
 
