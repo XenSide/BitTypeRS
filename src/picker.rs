@@ -65,14 +65,17 @@ pub struct Aim {
     seq: u64,
 }
 impl Aim {
-    pub fn new(entries: &[Entry], target: &Target, recent: &HashMap<String, usize>, seq: u64) -> Self {
+    /// `recent` maps a program to the id of the login last used in it.
+    pub fn new(entries: &[Entry], target: &Target, recent: &HashMap<String, String>, seq: u64) -> Self {
         Self {
             seq,
             title: target.title.clone(),
             exe: target.exe.clone(),
             window: target.window as usize,
             matches: matching::Window::new(&target.title, &target.exe).ranked(entries),
-            previous: recent.get(&target.exe.to_lowercase()).copied(),
+            previous: recent
+                .get(&target.exe.to_lowercase())
+                .and_then(|id| entries.iter().position(|e| &e.id == id)),
         }
     }
 }

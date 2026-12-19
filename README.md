@@ -116,7 +116,12 @@ The picker runs as a separate process that exits when it closes. OpenGL drivers 
 cargo test --release --locked
 cargo build --release --locked
 pwsh -NoProfile -File .\tests\windows-smoke.ps1
+pwsh -NoProfile -File .\tests\perf.ps1
 ```
+
+`tests\perf.ps1` is the performance regression test. It checks idle CPU and memory, the time from shortcut to picker, CPU per keypress and memory after closing, each against a limit. `cargo test` also checks that the CLI calls of an unlock run in parallel, using a fake CLI from `examples/fake_bw.rs`. Both UI scripts skip themselves while a fullscreen app such as a game has focus.
+
+BitTypeRS writes timings, errors and crashes to `%LOCALAPPDATA%\BitTypeRS\bittypers.log`. It never logs passwords, logins or window titles.
 
 `target\release\bittypers.exe --demo` runs against a built-in vault of fake logins, with icons from `icons.bitwarden.net`. The smoke test drives the real shortcut and picker against a throwaway Windows form and checks what lands in its fields. Quit any running BitTypeRS and KeePassXC first so the shortcut is free.
 

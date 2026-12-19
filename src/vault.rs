@@ -158,6 +158,7 @@ pub fn demo_entries() -> Result<Vec<Entry>, String> {
     metadata(include_bytes!("demo.json"), &[])
 }
 
+#[derive(Clone)]
 pub struct Vault {
     base: PathBuf,
     data: PathBuf,
@@ -170,11 +171,36 @@ pub struct Values {
     pub password: Zeroizing<String>,
     pub totp: Zeroizing<String>,
 }
+
+/// The Bitwarden desktop app's saved state, read straight from disk.
+fn desktop_state() -> Option<serde_json::Value> {
+    let file = PathBuf::from(std::env::var_os("APPDATA")?).join(r"Bitwarden\data.json");
+    serde_json::from_slice(&std::fs::read(file).ok()?).ok()
+}
+
+/// Account and server from the CLI's own state file. Reading it costs nothing, where
+/// `bw status` starts Node.js for about 650 ms.
+struct Account {
+    user: String,
+    email: String,
+    server: String,
+}
+fn account(data: &std::path::Path) -> Option<Account> {
+    let state: serde_json::Value = serde_json::from_slice(&std::fs::read(data.join("data.json")).ok()?).ok()?;
+    let user = state["global_account_activeAccountId"].as_str()?.to_owned();
+    let email = state["global_account_accounts"][&user]["email"].as_str().unwrap_or_default().to_owned();
+    let urls = |key: &str| state[key]["urls"]["base"].as_str().map(str::to_owned);
+    let server = urls(&format!("user_{user}_environment_environment")).or_else(|| urls("global_environment_environment"))?;
+    Some(Account { user, email, server })
+}
+
 impl Vault {
     fn command(&self) -> Command {
         let mut c = Command::new(self.base.join("bw.exe"));
-        let root=self.base.join("root.pem");
-        if root.is_file(){c.env("NODE_EXTRA_CA_CERTS", root);}
+        let root = self.base.join("root.pem");
+        if root.is_file() {
+            c.env("NODE_EXTRA_CA_CERTS", root);
+        }
         c.env("BITWARDENCLI_APPDATA_DIR", &self.data)
             .env_remove("BW_SESSION")
             .env_remove("BW_CLIENTID")
@@ -185,6 +211,7 @@ impl Vault {
         c
     }
     fn read(&self, args: &[&str]) -> Result<Zeroizing<Vec<u8>>, String> {
+        let started = std::time::Instant::now();
         let out = self
             .command()
             .args(args)
@@ -194,6 +221,7 @@ impl Vault {
             .stderr(Stdio::null())
             .output()
             .map_err(|_| "Cannot start bw.exe beside bittypers.exe")?;
+        crate::log::line(&format!("bw {} {} in {} ms", args.join(" "), out.status, started.elapsed().as_millis()));
         let data = Zeroizing::new(out.stdout);
         if !out.status.success() {
             return Err(format!(
@@ -204,12 +232,13 @@ impl Vault {
         Ok(data)
     }
     pub fn open(demo: bool) -> Result<Self, String> {
+        let base: PathBuf = std::env::current_exe()
+            .map_err(|_| "Application path")?
+            .parent()
+            .ok_or("Application path")?
+            .into();
         let mut v = Self {
-            base: std::env::current_exe()
-                .map_err(|_| "Application path")?
-                .parent()
-                .unwrap()
-                .into(),
+            base,
             data: PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA missing")?)
                 .join("BitTypeRS/cli"),
             server: String::new(),
@@ -220,19 +249,15 @@ impl Vault {
         if demo {
             return Ok(v);
         }
-        let status: serde_json::Value =
-            serde_json::from_slice(&v.read(&["status"])?).map_err(|_| "CLI status unavailable")?;
-        let server = status["serverUrl"].as_str().unwrap_or_default();
-        let uri = url::Url::parse(server).map_err(|_| "Configure an HTTPS server using install.ps1.")?;
+        let Some(account) = account(&v.data) else {
+            return Err("Sign in once with install.ps1, then start BitTypeRS again.".into());
+        };
+        let uri = url::Url::parse(&account.server).map_err(|_| "Configure an HTTPS server using install.ps1.")?;
         if uri.scheme() != "https" || uri.host_str().is_none() {
             return Err("Expected an HTTPS vault server.".into());
         }
-        v.server = server.trim_end_matches('/').into();
-        v.user = status["userId"].as_str().unwrap_or_default().into();
-        if status["status"] == "unauthenticated" {
-            return Err("Sign in once with install.ps1, then start BitTypeRS again.".into());
-        }
-        let email = status["userEmail"].as_str().unwrap_or_default().to_owned();
+        v.server = account.server.trim_end_matches('/').into();
+        v.user = account.user;
         let host = uri.host_str().unwrap_or_default().to_owned();
         let mut problem = String::new();
         let mut desktop = v.unlock_with_desktop();
@@ -241,7 +266,8 @@ impl Vault {
                 break key;
             }
             // An empty error means the user cancelled; the caller shows nothing.
-            let password = crate::unlock::ask(&email, &host, &problem)?.ok_or_else(String::new)?;
+            let password = crate::unlock::ask(&account.email, &host, &problem)?.ok_or_else(String::new)?;
+            let started = std::time::Instant::now();
             let out = v
                 .command()
                 .args(["unlock", "--raw", "--nointeraction", "--passwordenv", "BITTYPERS_PASSWORD"])
@@ -252,6 +278,7 @@ impl Vault {
                 .stderr(Stdio::piped())
                 .output()
                 .map_err(|_| "Cannot start bw.exe beside bittypers.exe")?;
+            crate::log::line(&format!("bw unlock with password {} in {} ms", out.status, started.elapsed().as_millis()));
             let data = Zeroizing::new(out.stdout);
             if out.status.success() {
                 break data;
@@ -277,18 +304,25 @@ impl Vault {
             return Err("Invalid Bitwarden CLI unlock response.".into());
         }
         v.session.push_str(key);
-        v.read(&["sync"])?;
         Ok(v)
     }
     /// Asks the unlocked Bitwarden desktop app for the key, the way `bw unlock` does when it
     /// gets no password: the desktop confirms with Windows Hello and answers over its IPC.
-    /// When the desktop cannot help, the CLI falls back to its own password prompt; that
-    /// prompt is the signal to stop and show ours.
+    /// Skipped when the desktop app is not running or has Windows Hello unlock off, since
+    /// the attempt then only costs about two seconds before the password prompt.
+    /// When the desktop declines anyway, the CLI falls back to its own password prompt;
+    /// that prompt is the signal to stop and show ours.
     fn unlock_with_desktop(&self) -> Option<Zeroizing<Vec<u8>>> {
         let local = std::env::var_os("LOCALAPPDATA")?;
         if !PathBuf::from(local).join(r"Programs\Bitwarden\desktop_proxy.exe").is_file() {
             return None;
         }
+        let key = format!("user_{}_biometricSettings_biometricUnlockEnabled", self.user);
+        if desktop_state()?[&key] != serde_json::Value::Bool(true) || !crate::win::process_running("Bitwarden.exe") {
+            crate::log::line("desktop unlock skipped: desktop app closed or Windows Hello unlock off");
+            return None;
+        }
+        let started = std::time::Instant::now();
         let mut child = self
             .command()
             .args(["unlock", "--raw"])
@@ -321,16 +355,14 @@ impl Vault {
         });
         let out = child.wait_with_output().ok()?;
         let _ = watcher.join();
+        crate::log::line(&format!("desktop unlock {} in {} ms", out.status, started.elapsed().as_millis()));
         let key = Zeroizing::new(out.stdout);
         out.status.success().then_some(key)
     }
     /// The Bitwarden desktop app's vault timeout for this account, when it has one.
     pub fn lock_policy(&self) -> crate::tray::Policy {
-        let file = std::env::var_os("APPDATA")
-            .map(|a| PathBuf::from(a).join(r"Bitwarden\data.json"))
-            .and_then(|f| std::fs::read(f).ok());
         let key = format!("user_{}_vaultTimeoutSettings_vaultTimeout", self.user);
-        match file.and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok()) {
+        match desktop_state() {
             Some(state) if !self.demo && !self.user.is_empty() && state.get(&key).is_some() => {
                 crate::tray::Policy::from_desktop(&state[&key])
             }
@@ -350,13 +382,26 @@ impl Vault {
             let _ = self.read(&["lock"]);
         }
     }
+    /// Both lists come from the local cache, so they run side by side.
     pub fn list(&self) -> Result<Vec<Entry>, String> {
         if self.demo {
             return demo_entries();
         }
-        let folders = serde_json::from_slice::<Vec<Folder>>(&self.read(&["list", "folders"])?)
-            .map_err(|_| "Unexpected folder data")?;
-        metadata(&self.read(&["list", "items"])?, &folders)
+        let (folders, items) = std::thread::scope(|scope| {
+            let folders = scope.spawn(|| self.read(&["list", "folders"]));
+            let items = self.read(&["list", "items"]);
+            (folders.join().unwrap_or_else(|_| Err("Folder list crashed".into())), items)
+        });
+        let folders = serde_json::from_slice::<Vec<Folder>>(&folders?).map_err(|_| "Unexpected folder data")?;
+        metadata(&items?, &folders)
+    }
+    /// Pulls server changes, then lists again. Runs in the background after unlocking.
+    pub fn sync(&self) -> Result<Vec<Entry>, String> {
+        if self.demo {
+            return demo_entries();
+        }
+        self.read(&["sync"])?;
+        self.list()
     }
     pub fn resolve(&self, e: &Entry, actions: &[Action]) -> Result<Values, String> {
         let mut values = Values {
@@ -419,6 +464,47 @@ mod tests {
         let e = demo_entries().unwrap();
         assert!(e.iter().any(|e| e.totp) && e.iter().all(|e| e.user.ends_with("example.test")));
     }
+    #[test]
+    fn reads_account_without_starting_the_cli() {
+        let dir = std::env::temp_dir().join(format!("bittypers-account-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = r#"{"global_account_activeAccountId":"u1","global_account_accounts":{"u1":{"email":"me@example.test"}},
+            "user_u1_environment_environment":{"urls":{"base":"https://vault.example.test"}}}"#;
+        std::fs::write(dir.join("data.json"), state).unwrap();
+        let a = account(&dir).unwrap();
+        assert_eq!((a.user.as_str(), a.email.as_str(), a.server.as_str()), ("u1", "me@example.test", "https://vault.example.test"));
+        std::fs::write(dir.join("data.json"), "{}").unwrap();
+        assert!(account(&dir).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Performance regression guard: every CLI call pays a Node.js start, so the two
+    /// lists must run side by side. Uses examples/fake_bw.rs, which `cargo test` builds.
+    #[test]
+    fn lists_run_in_parallel() {
+        let examples = std::env::current_exe().unwrap().parent().unwrap().parent().unwrap().join("examples");
+        let fake = examples.join("fake_bw.exe");
+        assert!(fake.is_file(), "build the fake CLI first: cargo test builds examples/fake_bw.rs");
+        let dir = std::env::temp_dir().join(format!("bittypers-perf-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::copy(&fake, dir.join("bw.exe")).unwrap();
+        let vault = Vault {
+            base: dir.clone(),
+            data: dir.clone(),
+            server: String::new(),
+            user: "u1".into(),
+            session: Zeroizing::new("A".repeat(88)),
+            demo: false,
+        };
+        let started = std::time::Instant::now();
+        let entries = vault.list().unwrap();
+        let elapsed = started.elapsed();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(entries[0].folder, "Games");
+        // Two serial calls take at least 800 ms; parallel ones about 400 ms.
+        assert!(elapsed < std::time::Duration::from_millis(700), "list took {elapsed:?}");
+    }
+
     #[test]
     fn protected_items_are_skipped() {
         let data=br#"[{"id":"1","name":"private","login":{},"reprompt":1},{"id":"2","name":"old","login":{},"deletedDate":"x"},{"id":"3","name":"off","login":{},"fields":[{"name":"Auto-Type","value":"off"}]}]"#;

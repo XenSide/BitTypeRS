@@ -8,8 +8,17 @@ public class Lab {
  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr w);
  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr w, out uint pid);
+ [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr w, out RECT r);
+ public struct RECT { public int L, T, R, B; }
 }
 "@
+# It steals focus for a minute, so it refuses to run over a fullscreen app (a game).
+$fg=[Lab]::GetForegroundWindow(); $rect=[Lab+RECT]::new(); $null=[Lab]::GetWindowRect($fg,[ref]$rect)
+$screen=[Windows.Forms.Screen]::FromHandle($fg).Bounds
+if($args -notcontains '-Force' -and ($rect.R-$rect.L) -ge $screen.Width -and ($rect.B-$rect.T) -ge $screen.Height){
+ Write-Output 'Skipped: a fullscreen window has focus. Pass -Force to run anyway.'
+ exit 0
+}
 function Wait-UI([int]$ms){
  $end=(Get-Date).AddMilliseconds($ms)
  while((Get-Date) -lt $end){[Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 20}

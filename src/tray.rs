@@ -12,6 +12,7 @@ const PICK:i32=1;
 const LOCK:i32=2;
 const NOTIFY:u32=WM_APP+17;
 pub const PICKED:u32=WM_APP+18;
+pub const REFRESHED:u32=WM_APP+19;
 const TIMEOUT:usize=10;
 /// When BitTypeRS locks itself. Copied from the Bitwarden desktop app's vault timeout, so
 /// BitTypeRS never asks for Windows Hello while the desktop app is still unlocked.
@@ -42,7 +43,7 @@ pub const SHORTCUT:&str="Ctrl+Shift+K";
 
 /// Pending events are bits so one never hides another; wait() returns the most urgent.
 #[derive(Clone,Copy,PartialEq,Eq)]
-pub enum Event{Open=1,Picked=2,Lock=4,Quit=8}
+pub enum Event{Open=1,Picked=2,Lock=4,Quit=8,Refreshed=16}
 
 thread_local! {
     static EVENTS:Cell<u8>=const{Cell::new(0)};
@@ -101,6 +102,7 @@ unsafe extern "system" fn procedure(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRES
             WM_POWERBROADCAST if POLICY.get().on_sleep && wp as u32==PBT_APMSUSPEND=>signal(Event::Lock),
             WM_CLOSE|WM_ENDSESSION=>signal(Event::Quit),
             PICKED=>{PICKED_PID.set(wp as u32);signal(Event::Picked)},
+            REFRESHED=>signal(Event::Refreshed),
             NOTIFY if matches!(lp as u32,WM_LBUTTONUP|WM_RBUTTONUP)=>menu(hwnd),
             n if n!=0 && n==RESTART.get()=>{Shell_NotifyIconW(NIM_ADD,&data(hwnd));}
             _=>return DefWindowProcW(hwnd,msg,wp,lp)
@@ -151,7 +153,7 @@ impl Tray {
     pub fn wait(&self)->Event{
         let mut msg=MSG::default();
         loop{
-            for e in [Event::Quit,Event::Lock,Event::Picked,Event::Open]{
+            for e in [Event::Quit,Event::Lock,Event::Picked,Event::Open,Event::Refreshed]{
                 let pending=EVENTS.get();
                 if pending&e as u8!=0{
                     EVENTS.set(pending&!(e as u8));
