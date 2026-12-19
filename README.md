@@ -74,11 +74,16 @@ KeePassXC registers Ctrl+Shift+K for its own auto-type. Close KeePassXC or chang
 
 ## Locking
 
-BitTypeRS uses its own CLI profile, separate from the Bitwarden desktop app, so locking one leaves the other unlocked. It locks itself:
+BitTypeRS uses its own CLI profile, separate from the Bitwarden desktop app, so locking one leaves the other unlocked. To avoid asking for Windows Hello while the desktop app is still unlocked, BitTypeRS copies the desktop app's **Vault timeout** each time it unlocks:
 
-- after 15 minutes without a completed fill,
-- when you lock Windows, disconnect a remote session or put the PC to sleep,
-- when you press Ctrl+Alt+Shift+L or choose **Lock** in the tray menu.
+| Desktop vault timeout | BitTypeRS locks |
+| --- | --- |
+| On restart, Never | only when it quits, for example at shutdown |
+| On system lock, On system idle | when Windows locks, a remote session disconnects or the PC sleeps |
+| On sleep | when the PC sleeps |
+| A number of minutes | after that many minutes without a completed fill |
+
+Without the desktop app it locks after 15 minutes without a fill, when Windows locks and when the PC sleeps. Ctrl+Alt+Shift+L or **Lock** in the tray menu always locks.
 
 Locking runs `bw lock` and forgets the login list and the per-app memory. The tray icon stays. The next Ctrl+Shift+K unlocks again, through the desktop app when it can, then opens the picker for the window you were in. **Quit** in the tray menu locks and exits.
 

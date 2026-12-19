@@ -64,6 +64,7 @@ fn serve(
     entries: &[vault::Entry],
     mut next: Option<win::Target>,
 ) -> Result<bool, String> {
+    tray.set_policy(vault.lock_policy());
     tray.set_locked(false);
     // Entry indexes stay valid for this snapshot of the vault; they are forgotten at lock.
     let mut recent = HashMap::new();

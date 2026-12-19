@@ -13,7 +13,31 @@ const LOCK:i32=2;
 const NOTIFY:u32=WM_APP+17;
 pub const PICKED:u32=WM_APP+18;
 const TIMEOUT:usize=10;
-pub const IDLE:Duration=Duration::from_secs(900);
+/// When BitTypeRS locks itself. Copied from the Bitwarden desktop app's vault timeout, so
+/// BitTypeRS never asks for Windows Hello while the desktop app is still unlocked.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct Policy{pub idle:Option<Duration>,pub on_lock:bool,pub on_sleep:bool}
+impl Policy{
+    /// Without a desktop app to follow: 15 minutes without a fill, Windows lock or sleep.
+    pub const DEFAULT:Self=Self{idle:Some(Duration::from_secs(900)),on_lock:true,on_sleep:true};
+    /// Maps the desktop's `vaultTimeout` value (minutes or a named trigger).
+    pub fn from_desktop(timeout:&serde_json::Value)->Self{
+        let none=Self{idle:None,on_lock:false,on_sleep:false};
+        match timeout{
+            serde_json::Value::Number(n)=>match n.as_u64(){
+                Some(m @ 1..)=>Self{idle:Some(Duration::from_secs(m*60)),..none},
+                _=>Self{on_lock:true,on_sleep:true,..none},
+            },
+            serde_json::Value::String(s)=>match s.as_str(){
+                "onLocked"|"onIdle"=>Self{on_lock:true,on_sleep:true,..none},
+                "onSleep"=>Self{on_sleep:true,..none},
+                "onRestart"|"never"=>none,
+                _=>Self::DEFAULT,
+            },
+            _=>Self::DEFAULT,
+        }
+    }
+}
 pub const SHORTCUT:&str="Ctrl+Shift+K";
 
 /// Pending events are bits so one never hides another; wait() returns the most urgent.
@@ -25,6 +49,7 @@ thread_local! {
     // Captured when the hotkey arrives, while the user's window still has focus.
     static TARGET:RefCell<Option<Target>>=const{RefCell::new(None)};
     static LOCKED:Cell<bool>=const{Cell::new(false)};
+    static POLICY:Cell<Policy>=const{Cell::new(Policy::DEFAULT)};
     static PICKED_PID:Cell<u32>=const{Cell::new(0)};
     static RESTART:Cell<u32>=const{Cell::new(0)};
     static ICON:Cell<HICON>=const{Cell::new(null_mut())};
@@ -72,8 +97,8 @@ unsafe extern "system" fn procedure(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRES
             },
             WM_HOTKEY=>signal(Event::Lock),
             WM_TIMER if wp==TIMEOUT=>signal(Event::Lock),
-            WM_WTSSESSION_CHANGE if matches!(wp as u32,WTS_SESSION_LOCK|WTS_REMOTE_DISCONNECT|WTS_CONSOLE_DISCONNECT)=>signal(Event::Lock),
-            WM_POWERBROADCAST if wp as u32==PBT_APMSUSPEND=>signal(Event::Lock),
+            WM_WTSSESSION_CHANGE if POLICY.get().on_lock && matches!(wp as u32,WTS_SESSION_LOCK|WTS_REMOTE_DISCONNECT|WTS_CONSOLE_DISCONNECT)=>signal(Event::Lock),
+            WM_POWERBROADCAST if POLICY.get().on_sleep && wp as u32==PBT_APMSUSPEND=>signal(Event::Lock),
             WM_CLOSE|WM_ENDSESSION=>signal(Event::Quit),
             PICKED=>{PICKED_PID.set(wp as u32);signal(Event::Picked)},
             NOTIFY if matches!(lp as u32,WM_LBUTTONUP|WM_RBUTTONUP)=>menu(hwnd),
@@ -105,8 +130,16 @@ impl Tray {
             Ok(tray)
         }
     }
-    /// Restart the idle countdown. The timer is one WM_TIMER after 15 minutes, not a poll.
-    pub fn reset(&self){unsafe{SetTimer(self.0,TIMEOUT,IDLE.as_millis() as u32,None);}}
+    /// Restart the idle countdown: one WM_TIMER when it runs out, not a poll.
+    pub fn reset(&self){
+        unsafe{
+            match POLICY.get().idle{
+                Some(idle)=>{SetTimer(self.0,TIMEOUT,idle.as_millis().min(u32::MAX as u128) as u32,None);}
+                None=>{KillTimer(self.0,TIMEOUT);}
+            }
+        }
+    }
+    pub fn set_policy(&self,policy:Policy){POLICY.set(policy)}
     pub fn set_locked(&self,locked:bool){
         LOCKED.set(locked);
         unsafe{
@@ -143,5 +176,20 @@ impl Drop for Tray{
             if !icon.is_null(){DestroyIcon(icon);}
             DestroyWindow(self.0);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]
+    fn follows_desktop_timeout(){
+        let none=Policy{idle:None,on_lock:false,on_sleep:false};
+        assert_eq!(Policy::from_desktop(&serde_json::json!("onRestart")),none);
+        assert_eq!(Policy::from_desktop(&serde_json::json!("never")),none);
+        assert_eq!(Policy::from_desktop(&serde_json::json!(5)),Policy{idle:Some(Duration::from_secs(300)),..none});
+        assert_eq!(Policy::from_desktop(&serde_json::json!("onLocked")),Policy{on_lock:true,on_sleep:true,..none});
+        assert_eq!(Policy::from_desktop(&serde_json::json!("onSleep")),Policy{on_sleep:true,..none});
+        assert_eq!(Policy::from_desktop(&serde_json::json!("custom?")),Policy::DEFAULT);
     }
 }

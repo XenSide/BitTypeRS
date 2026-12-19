@@ -166,6 +166,7 @@ pub struct Vault {
     base: PathBuf,
     data: PathBuf,
     pub server: String,
+    user: String,
     session: Zeroizing<String>,
     demo: bool,
 }
@@ -216,6 +217,7 @@ impl Vault {
             data: PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA missing")?)
                 .join("BitTypeRS/cli"),
             server: String::new(),
+            user: String::new(),
             session: Zeroizing::default(),
             demo,
         };
@@ -230,6 +232,7 @@ impl Vault {
             return Err("Expected an HTTPS vault server.".into());
         }
         v.server = server.trim_end_matches('/').into();
+        v.user = status["userId"].as_str().unwrap_or_default().into();
         if status["status"] == "unauthenticated" {
             return Err("Sign in once with install.ps1, then start BitTypeRS again.".into());
         }
@@ -324,6 +327,19 @@ impl Vault {
         let _ = watcher.join();
         let key = Zeroizing::new(out.stdout);
         out.status.success().then_some(key)
+    }
+    /// The Bitwarden desktop app's vault timeout for this account, when it has one.
+    pub fn lock_policy(&self) -> crate::tray::Policy {
+        let file = std::env::var_os("APPDATA")
+            .map(|a| PathBuf::from(a).join(r"Bitwarden\data.json"))
+            .and_then(|f| std::fs::read(f).ok());
+        let key = format!("user_{}_vaultTimeoutSettings_vaultTimeout", self.user);
+        match file.and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok()) {
+            Some(state) if !self.demo && !self.user.is_empty() && state.get(&key).is_some() => {
+                crate::tray::Policy::from_desktop(&state[&key])
+            }
+            _ => crate::tray::Policy::DEFAULT,
+        }
     }
     /// Vaultwarden and Bitwarden serve site icons at {server}/icons/{domain}/icon.png.
     pub fn icon_base(&self) -> String {
