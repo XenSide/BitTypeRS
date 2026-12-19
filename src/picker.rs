@@ -1,6 +1,6 @@
 //! The picker runs in a child process (`bittypers --picker`). The OpenGL driver keeps
 //! about 100 MB after the first window, and only a process exit gives it back. The parent
-//! writes JSON lines to stdin (the logins once, then each target) and reads one pick back.
+//! writes JSON lines to stdin (the logins once, then each target) and reads each choice as soon as the window hides.
 use crate::{
     icons::{Icons, Textures},
     matching, tray,
@@ -21,7 +21,7 @@ use std::{
 use windows_sys::Win32::{
     Foundation::HWND,
     System::Threading::CREATE_NO_WINDOW,
-    UI::WindowsAndMessaging::{AllowSetForegroundWindow, PostMessageW, SetForegroundWindow},
+    UI::WindowsAndMessaging::{AllowSetForegroundWindow, PostMessageW, SetForegroundWindow, ShowWindow, SW_HIDE, SW_SHOWNOACTIVATE},
 };
 
 pub(crate) const WIDTH: f32 = 640.;
@@ -133,6 +133,7 @@ impl Picker {
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
                 if let Ok(p) = serde_json::from_str::<Pick>(&line) {
                     *slot.lock().unwrap() = Some((p.id, p.template, p.seq));
+                    unsafe { PostMessageW(notify as HWND, tray::PICKED, pid as usize, 0) };
                 }
             }
             // End of output: the picker exited, with or without a choice.
@@ -158,8 +159,8 @@ impl Picker {
         self.send(&Update { entries: None, aim: Some(aim.clone()) })
     }
     /// New logins for the same target, after unlocking or a background sync.
-    pub fn refresh(&mut self, entries: &[Entry], aim: &Aim) -> Result<(), String> {
-        self.send(&Update { entries: Some(entries.to_vec()), aim: Some(aim.clone()) })
+    pub fn refresh(&mut self, entries: &[Entry], aim: Option<Aim>) -> Result<(), String> {
+        self.send(&Update { entries: Some(entries.to_vec()), aim })
     }
     pub fn pid(&self) -> u32 {
         self.child.id()
@@ -191,6 +192,7 @@ static BEFORE_MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
 
 struct View<'a> {
     traced: bool,
+    parked: bool,
     entries: Vec<Entry>,
     loading: bool,
     icons: &'a Icons,
@@ -232,7 +234,10 @@ impl View<'_> {
 
 impl eframe::App for View<'_> {
     fn raw_input_hook(&mut self, _: &egui::Context, raw: &mut egui::RawInput) {
-        win::typed_text(raw)
+        win::typed_text(raw);
+        if self.parked {
+            raw.events.clear();
+        }
     }
 
     fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
@@ -253,26 +258,36 @@ impl eframe::App for View<'_> {
             ctx.send_viewport_cmd(ViewportCommand::Close);
             return;
         }
-        // A new list for the same target: keep what the user typed and where they are.
+        // A list refresh can arrive while hidden or coalesce with a new hotkey.
+        let first = self.loading;
         if let Some(entries) = entries {
-            let first = self.loading;
             self.entries = entries;
             self.loading = false;
-            if let Some(aim) = aim.filter(|a| a.seq == self.aim.seq) {
+            self.scroll = true;
+        }
+        if let Some(aim) = aim {
+            if aim.seq != self.aim.seq {
+                let window = aim.window as HWND;
+                self.retarget(aim);
+                win::center(self.hwnd, window, height(MAX_ROWS));
+                if self.parked {
+                    self.parked = false;
+                    self.icons.attach(Some(ctx.clone()));
+                    unsafe { ShowWindow(self.hwnd, SW_SHOWNOACTIVATE) };
+                }
+                unsafe { SetForegroundWindow(self.hwnd) };
+                ctx.send_viewport_cmd(ViewportCommand::Focus);
+            } else {
+                // A refresh for this target preserves the search and selection.
                 self.matches = aim.matches.clone();
                 if first {
                     (self.all, self.selected) = initial_scope(&aim.matches, aim.previous, self.entries.len());
                 }
                 self.aim = aim;
             }
-            self.scroll = true;
-        // The hotkey pressed in another app while the picker stayed open: follow it.
-        } else if let Some(aim) = aim {
-            let window = aim.window as HWND;
-            self.retarget(aim);
-            win::center(self.hwnd, window, height(MAX_ROWS));
-            unsafe { SetForegroundWindow(self.hwnd) };
-            ctx.send_viewport_cmd(ViewportCommand::Focus);
+        }
+        if self.parked {
+            return;
         }
         let focused = ctx.input(|i| i.focused);
         let consume = |m, k| ctx.input_mut(|i| i.consume_key(m, k));
@@ -623,9 +638,13 @@ impl View<'_> {
         if pick {
             let pick = Pick { id: e.id.clone(), template: action.unwrap_or(&e.template).into(), seq: self.aim.seq };
             if let Ok(line) = serde_json::to_string(&pick) {
+                // Hide before notifying the parent so focus can return immediately.
+                self.parked = true;
+                self.query.clear();
+                self.icons.attach(None);
+                unsafe { ShowWindow(self.hwnd, SW_HIDE) };
                 println!("{line}");
             }
-            ui.ctx().send_viewport_cmd(ViewportCommand::Close);
         }
     }
 }
@@ -666,6 +685,7 @@ pub fn child() -> Result<(), String> {
     let window = aim.window as HWND;
     let mut view = View {
         traced: false,
+        parked: false,
         entries: init.entries,
         loading: init.loading,
         icons: &icons,

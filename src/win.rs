@@ -99,6 +99,25 @@ fn keypress(mods: u16, key: u16) -> Result<(), String> {
     send(&mut batch)
 }
 
+/// Require two consecutive samples with the target in front and modifiers up.
+/// Once acquired, losing focus cancels the fill even if it would soon return.
+#[derive(Default)]
+struct Focus {
+    acquired: bool,
+    released: bool,
+}
+impl Focus {
+    fn ready(&mut self, here: bool, held: bool, elapsed: Duration) -> Result<bool, String> {
+        if elapsed >= Duration::from_millis(500) || (self.acquired && !here) {
+            return Err("Cancelled. Target lost focus or a modifier is still down.".into());
+        }
+        self.acquired |= here;
+        let ready = here && !held && self.released;
+        self.released = here && !held;
+        Ok(ready)
+    }
+}
+
 impl Target {
     #[cfg(test)]
     pub fn fake(title: &str, exe: &str) -> Self {
@@ -141,11 +160,25 @@ impl Target {
         Ok(())
     }
     pub fn restore(&self) -> Result<(), String> {
-        unsafe {
-            SetForegroundWindow(self.window);
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(self.window, &mut pid) };
+        if pid != self.pid || title(self.window) != self.title || pressed(VK_ESCAPE) {
+            return Err("Cancelled. Target changed or Escape was pressed.".into());
         }
-        sleep(Duration::from_millis(500));
-        self.check()
+        let previous = unsafe { GetForegroundWindow() };
+        let start = Instant::now();
+        unsafe { SetForegroundWindow(self.window) };
+        let mut focus = Focus::default();
+        loop {
+            let current = unsafe { GetForegroundWindow() };
+            if pressed(VK_ESCAPE) || (!current.is_null() && current != previous && current != self.window) {
+                return Err("Cancelled. Focus changed or Escape was pressed.".into());
+            }
+            if focus.ready(current == self.window, modifiers(), start.elapsed())? {
+                return self.check();
+            }
+            sleep(Duration::from_millis(8));
+        }
     }
     fn pause(&self, ms: u32) -> Result<(), String> {
         let until = Instant::now() + Duration::from_millis(ms as u64);
@@ -324,5 +357,20 @@ mod tests {
         let mut units: Vec<u16> = "a@é😀".encode_utf16().collect();
         units.extend([0x08, 0x16, 0x0d]);
         assert_eq!(super::text_from_units(&units), "a@é😀");
+    }
+}
+
+#[cfg(test)]
+mod focus_tests {
+    use super::*;
+    #[test]
+    fn needs_stable_focus_and_released_modifiers() {
+        let mut f = Focus::default();
+        for (here, held) in [(false, false), (true, true), (true, false), (true, true), (true, false)] {
+            assert!(!f.ready(here, held, Duration::ZERO).unwrap());
+        }
+        assert!(f.ready(true, false, Duration::from_millis(50)).unwrap());
+        assert!(f.ready(false, false, Duration::from_millis(60)).is_err());
+        assert!(Focus::default().ready(true, true, Duration::from_millis(500)).is_err());
     }
 }

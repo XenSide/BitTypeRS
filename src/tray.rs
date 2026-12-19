@@ -14,6 +14,8 @@ const NOTIFY:u32=WM_APP+17;
 pub const PICKED:u32=WM_APP+18;
 pub const REFRESHED:u32=WM_APP+19;
 const TIMEOUT:usize=10;
+const RELEASE_PICKER:usize=11;
+const WARM_MS:u32=10_000;
 /// When BitTypeRS locks itself. Copied from the Bitwarden desktop app's vault timeout, so
 /// BitTypeRS never asks for Windows Hello while the desktop app is still unlocked.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -43,7 +45,7 @@ pub const SHORTCUT:&str="Ctrl+Shift+K";
 
 /// Pending events are bits so one never hides another; wait() returns the most urgent.
 #[derive(Clone,Copy,PartialEq,Eq)]
-pub enum Event{Open=1,Picked=2,Lock=4,Quit=8,Refreshed=16}
+pub enum Event{Open=1,Picked=2,Lock=4,Quit=8,Refreshed=16,ReleasePicker=32}
 
 thread_local! {
     static EVENTS:Cell<u8>=const{Cell::new(0)};
@@ -102,6 +104,10 @@ unsafe extern "system" fn procedure(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRES
             },
             WM_HOTKEY=>signal(Event::Lock),
             WM_TIMER if wp==TIMEOUT=>signal(Event::Lock),
+            WM_TIMER if wp==RELEASE_PICKER=>{
+                KillTimer(hwnd,RELEASE_PICKER);
+                signal(Event::ReleasePicker);
+            }
             WM_WTSSESSION_CHANGE if POLICY.get().on_lock && matches!(wp as u32,WTS_SESSION_LOCK|WTS_REMOTE_DISCONNECT|WTS_CONSOLE_DISCONNECT)=>signal(Event::Lock),
             WM_POWERBROADCAST if POLICY.get().on_sleep && wp as u32==PBT_APMSUSPEND=>signal(Event::Lock),
             // Only a real end of session quits. Another program's WM_CLOSE must not end the
@@ -148,11 +154,19 @@ impl Tray {
             }
         }
     }
+    /// One wakeup after a choice. Reopening or locking cancels it.
+    pub fn park_picker(&self)->bool{
+        unsafe{SetTimer(self.0,RELEASE_PICKER,WARM_MS,None)!=0}
+    }
+    pub fn cancel_release(&self){
+        unsafe{KillTimer(self.0,RELEASE_PICKER);}
+        EVENTS.set(EVENTS.get() & !(Event::ReleasePicker as u8));
+    }
     pub fn set_policy(&self,policy:Policy){POLICY.set(policy)}
     pub fn set_locked(&self,locked:bool){
         LOCKED.set(locked);
         unsafe{
-            if locked{KillTimer(self.0,TIMEOUT);}else{self.reset()}
+            if locked{self.cancel_release();KillTimer(self.0,TIMEOUT);}else{self.reset()}
             Shell_NotifyIconW(NIM_MODIFY,&data(self.0));
         }
     }
@@ -160,7 +174,7 @@ impl Tray {
     pub fn wait(&self)->Event{
         let mut msg=MSG::default();
         loop{
-            for e in [Event::Quit,Event::Lock,Event::Picked,Event::Open,Event::Refreshed]{
+            for e in [Event::Quit,Event::Lock,Event::Picked,Event::Open,Event::Refreshed,Event::ReleasePicker]{
                 let pending=EVENTS.get();
                 if pending&e as u8!=0{
                     EVENTS.set(pending&!(e as u8));

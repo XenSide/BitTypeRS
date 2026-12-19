@@ -99,7 +99,9 @@ Measured on Windows 11 with an RTX 5080, using the demo vault.
 
 Nothing polls. The tray process sleeps in `GetMessageW` until Windows delivers the shortcut, a session change or the 15-minute timer. The picker redraws only on input, with no blinking caret.
 
-The picker runs as a separate process that exits when it closes. OpenGL drivers keep around 100 MB after the first window, and only a process exit gives that memory back. The cost is about 200 ms from the shortcut to a focused picker.
+After a choice, the picker hides for up to 10 seconds. Reopening it during that time reuses the window and OpenGL context for the next field. This temporarily retains the picker's memory. Escape with an empty search, locking, quitting or reaching the timeout releases the process. The closed figures above apply after it exits.
+
+BitTypeRS starts fetching the requested password or TOTP while Windows restores focus. It waits for the target to be in front and the modifier keys to be released, with a 500 ms timeout. It checks the window again before typing. The hidden picker never receives passwords or TOTP codes.
 
 ## Security notes
 

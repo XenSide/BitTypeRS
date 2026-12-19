@@ -127,8 +127,9 @@ fn serve(tray: &tray::Tray, vault: &Vault, mut next: Option<win::Target>) -> Res
                     }
                     loading = false;
                 }
-                if let (Some(p), Some((current, t))) = (picker.as_mut(), target.as_ref()) {
-                    let _ = p.refresh(&entries, &picker::Aim::new(&entries, t, &recent, *current));
+                if let Some(p) = picker.as_mut() {
+                    let aim = target.as_ref().map(|(seq, t)| picker::Aim::new(&entries, t, &recent, *seq));
+                    let _ = p.refresh(&entries, aim);
                 }
             }
             Event::Open => {
@@ -138,6 +139,7 @@ fn serve(tray: &tray::Tray, vault: &Vault, mut next: Option<win::Target>) -> Res
                 seq += 1;
                 let aim = picker::Aim::new(&entries, &t, &recent, seq);
                 // A hotkey while the picker is open moves it to the new window.
+                tray.cancel_release();
                 let reused = picker.as_mut().is_some_and(|p| p.retarget(&aim).is_ok());
                 if !reused {
                     let started = Instant::now();
@@ -156,18 +158,29 @@ fn serve(tray: &tray::Tray, vault: &Vault, mut next: Option<win::Target>) -> Res
                 if picker.as_ref().is_some_and(|p| p.pid() != tray::picked_pid()) {
                     continue;
                 }
-                let choice = picker.take().and_then(|mut p| p.take());
-                let (Some((id, template, made_for)), Some((current, target))) = (choice, target.take()) else {
+                let Some((id, template, made_for)) = picker.as_mut().and_then(|p| p.take()) else {
+                    // EOF without a choice (Escape or an unexpected exit).
+                    tray.cancel_release();
+                    picker = None;
+                    target = None;
                     continue;
                 };
-                if made_for != current {
+                if target.as_ref().is_none_or(|(current, _)| *current != made_for) {
                     continue;
+                }
+                let (_, target) = target.take().unwrap();
+                if !tray.park_picker() {
+                    picker = None;
                 }
                 let Some(entry) = entries.iter().find(|e| e.id == id) else { continue };
                 let perform = || {
                     let actions = sequence::parse(&template)?;
-                    target.restore()?;
-                    let values = vault.resolve(entry, &actions)?;
+                    let values = if actions.iter().any(|a| matches!(a, sequence::Action::Password | sequence::Action::Totp)) {
+                        in_parallel(|| target.restore(), || vault.resolve(entry, &actions))?
+                    } else {
+                        target.restore()?;
+                        vault.resolve(entry, &actions)?
+                    };
                     target.fill(entry, &values, &actions)
                 };
                 match perform() {
@@ -180,6 +193,11 @@ fn serve(tray: &tray::Tray, vault: &Vault, mut next: Option<win::Target>) -> Res
                     Err(e) => report(&e),
                 }
             }
+            Event::ReleasePicker => {
+                if target.is_none() {
+                    picker = None;
+                }
+            }
             Event::Quit => {
                 log::line("exit while unlocked");
                 return Ok(true);
@@ -187,6 +205,21 @@ fn serve(tray: &tray::Tray, vault: &Vault, mut next: Option<win::Target>) -> Res
             Event::Lock => return Ok(false),
         }
     }
+}
+
+/// Only the requested fill owns the result. A cancelled restore still joins the
+/// worker and drops its zeroizing values before returning to the tray loop.
+fn in_parallel<T: Send>(
+    restore: impl FnOnce() -> Result<(), String>,
+    resolve: impl FnOnce() -> Result<T, String> + Send,
+) -> Result<T, String> {
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(resolve);
+        let ready = restore();
+        let values = worker.join().map_err(|_| "Could not read the login.")?;
+        ready?;
+        values
+    })
 }
 
 fn report(message: &str) {
@@ -205,5 +238,27 @@ fn report(message: &str) {
                 0x30 | 0x1_0000 | 0x4_0000,
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn lookup_overlaps_restore_and_cancellation_wins() {
+        let (tx, rx) = mpsc::sync_channel(0);
+        let result = in_parallel(
+            || {
+                rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+                Err("cancelled".into())
+            },
+            || {
+                tx.send(()).unwrap();
+                Ok(42)
+            },
+        );
+        assert_eq!(result, Err("cancelled".into()));
+        assert_eq!(in_parallel(|| Ok(()), || Ok(42)), Ok(42));
+        assert_eq!(in_parallel(|| Ok(()), || Err::<(), _>("lookup".into())), Err("lookup".into()));
     }
 }
