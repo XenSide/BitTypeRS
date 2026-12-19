@@ -58,10 +58,10 @@ fn run() -> Result<(), String> {
         waiting = true;
         log::line("unlocking");
         let started = Instant::now();
-        match Vault::open(demo).and_then(|v| Ok((v.list()?, v))) {
-            Ok((entries, vault)) => {
-                log::line(&format!("unlocked with {} logins in {} ms", entries.len(), started.elapsed().as_millis()));
-                let quit = serve(&tray, &vault, entries, pending.take());
+        match Vault::open(demo) {
+            Ok(vault) => {
+                log::line(&format!("unlocked in {} ms", started.elapsed().as_millis()));
+                let quit = serve(&tray, &vault, pending.take());
                 vault.lock();
                 log::line("locked");
                 if quit? {
@@ -77,42 +77,59 @@ fn run() -> Result<(), String> {
 }
 
 /// Runs until the vault should lock. Returns true when the user quit.
-fn serve(
-    tray: &tray::Tray,
-    vault: &Vault,
-    entries: Vec<Entry>,
-    mut next: Option<win::Target>,
-) -> Result<bool, String> {
+fn serve(tray: &tray::Tray, vault: &Vault, mut next: Option<win::Target>) -> Result<bool, String> {
     tray.set_policy(vault.lock_policy());
     tray.set_locked(false);
-    let mut entries = Arc::new(entries);
-    // The list above came from the CLI's local cache. Pull server changes in the
-    // background so the picker opens now, and swap the list in when they arrive.
+    // Listing the vault takes a CLI start (about a second), so the picker opens at once
+    // and shows "Unlocking vault…" until the list arrives. A sync with the server follows
+    // in the same background thread and swaps in the fresh list.
+    let mut entries: Arc<Vec<Entry>> = Arc::default();
+    let mut loading = true;
     let (send, refreshed) = mpsc::channel();
     let (background, notify) = (vault.clone(), tray.hwnd() as usize);
     std::thread::spawn(move || {
+        let post = |list: Result<Vec<Entry>, String>| {
+            let ok = list.is_ok();
+            if send.send(list).is_ok() {
+                unsafe { PostMessageW(notify as _, tray::REFRESHED, 0, 0) };
+            }
+            ok
+        };
         let started = Instant::now();
-        let result = background.sync();
-        log::line(&format!("background sync ok={} in {} ms", result.is_ok(), started.elapsed().as_millis()));
-        if let Ok(list) = result
-            && send.send(list).is_ok()
-        {
-            unsafe { PostMessageW(notify as _, tray::REFRESHED, 0, 0) };
+        let first = background.list();
+        log::line(&format!("listed {:?} logins in {} ms", first.as_ref().map(Vec::len), started.elapsed().as_millis()));
+        if post(first) {
+            let started = Instant::now();
+            let synced = background.sync();
+            log::line(&format!("background sync ok={} in {} ms", synced.is_ok(), started.elapsed().as_millis()));
+            if synced.is_ok() {
+                post(synced);
+            }
         }
     });
     // Remembered by login id, so a refreshed list keeps the memory.
     let mut recent: HashMap<String, String> = HashMap::new();
-    // The open picker and the list it was given; its pick indexes refer to that list.
-    let mut picker: Option<(picker::Picker, Arc<Vec<Entry>>)> = None;
-    let mut target = None;
+    let mut picker: Option<picker::Picker> = None;
+    let mut target: Option<(u64, win::Target)> = None;
     let mut seq = 0;
     println!("Ready. {} to choose a login.", tray::SHORTCUT);
     loop {
         let event = if next.is_some() { Event::Open } else { tray.wait() };
         match event {
             Event::Refreshed => {
-                if let Ok(list) = refreshed.try_recv() {
-                    entries = Arc::new(list);
+                while let Ok(list) = refreshed.try_recv() {
+                    match list {
+                        Ok(list) => entries = Arc::new(list),
+                        Err(e) if loading => {
+                            report(&e);
+                            return Ok(false);
+                        }
+                        Err(e) => log::line(&format!("refresh failed: {e}")),
+                    }
+                    loading = false;
+                }
+                if let (Some(p), Some((current, t))) = (picker.as_mut(), target.as_ref()) {
+                    let _ = p.refresh(&entries, &picker::Aim::new(&entries, t, &recent, *current));
                 }
             }
             Event::Open => {
@@ -120,15 +137,13 @@ fn serve(
                     continue;
                 };
                 seq += 1;
+                let aim = picker::Aim::new(&entries, &t, &recent, seq);
                 // A hotkey while the picker is open moves it to the new window.
-                let reused = picker.as_mut().is_some_and(|(p, list)| {
-                    p.retarget(&picker::Aim::new(list, &t, &recent, seq)).is_ok()
-                });
+                let reused = picker.as_mut().is_some_and(|p| p.retarget(&aim).is_ok());
                 if !reused {
                     let started = Instant::now();
-                    let aim = picker::Aim::new(&entries, &t, &recent, seq);
-                    match picker::Picker::open(&entries, vault.icon_base(), &aim, tray.hwnd()) {
-                        Ok(p) => picker = Some((p, entries.clone())),
+                    match picker::Picker::open(&entries, loading, vault.icon_base(), &aim, tray.hwnd()) {
+                        Ok(p) => picker = Some(p),
                         Err(e) => {
                             report(&e);
                             continue;
@@ -139,17 +154,17 @@ fn serve(
                 target = Some((seq, t));
             }
             Event::Picked => {
-                if picker.as_ref().is_some_and(|(p, _)| p.pid() != tray::picked_pid()) {
+                if picker.as_ref().is_some_and(|p| p.pid() != tray::picked_pid()) {
                     continue;
                 }
-                let Some((mut open, list)) = picker.take() else { continue };
-                let (Some((idx, template, made_for)), Some((current, target))) = (open.take(), target.take()) else {
+                let choice = picker.take().and_then(|mut p| p.take());
+                let (Some((id, template, made_for)), Some((current, target))) = (choice, target.take()) else {
                     continue;
                 };
                 if made_for != current {
                     continue;
                 }
-                let Some(entry) = list.get(idx) else { continue };
+                let Some(entry) = entries.iter().find(|e| e.id == id) else { continue };
                 let perform = || {
                     let actions = sequence::parse(&template)?;
                     target.restore()?;

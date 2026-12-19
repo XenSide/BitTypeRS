@@ -54,7 +54,7 @@ fn initial_scope(matches: &[usize], previous: Option<usize>, total: usize) -> (b
 }
 
 /// Where to type: shown in the footer, and its window decides the monitor.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Aim {
     title: String,
     exe: String,
@@ -83,10 +83,19 @@ impl Aim {
 struct Init {
     entries: Vec<Entry>,
     icons: String,
+    /// The vault is still being listed; the logins follow in an Update.
+    loading: bool,
 }
+/// Later lines to the picker: a new target, a new list of logins, or both.
+#[derive(Serialize, Deserialize)]
+struct Update {
+    entries: Option<Vec<Entry>>,
+    aim: Option<Aim>,
+}
+/// The pick names the login by id: the parent's list may have been refreshed since.
 #[derive(Serialize, Deserialize)]
 struct Pick {
-    index: usize,
+    id: String,
     template: String,
     seq: u64,
 }
@@ -95,10 +104,10 @@ struct Pick {
 pub struct Picker {
     child: Child,
     stdin: ChildStdin,
-    choice: Arc<Mutex<Option<(usize, String, u64)>>>,
+    choice: Arc<Mutex<Option<(String, String, u64)>>>,
 }
 impl Picker {
-    pub fn open(entries: &[Entry], icons: String, aim: &Aim, notify: HWND) -> Result<Self, String> {
+    pub fn open(entries: &[Entry], loading: bool, icons: String, aim: &Aim, notify: HWND) -> Result<Self, String> {
         let mut child = Command::new(std::env::current_exe().map_err(|e| e.to_string())?)
             .arg("--picker")
             .stdin(Stdio::piped())
@@ -117,7 +126,7 @@ impl Picker {
         std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
                 if let Ok(p) = serde_json::from_str::<Pick>(&line) {
-                    *slot.lock().unwrap() = Some((p.index, p.template, p.seq));
+                    *slot.lock().unwrap() = Some((p.id, p.template, p.seq));
                 }
             }
             // End of output: the picker exited, with or without a choice.
@@ -126,8 +135,8 @@ impl Picker {
         });
         let stdin = child.stdin.take().unwrap();
         let mut picker = Self { child, stdin, choice };
-        picker.send(&Init { entries: entries.to_vec(), icons })?;
-        picker.send(aim)?;
+        picker.send(&Init { entries: entries.to_vec(), icons, loading })?;
+        picker.retarget(aim)?;
         Ok(picker)
     }
     fn send(&mut self, value: &impl Serialize) -> Result<(), String> {
@@ -140,12 +149,16 @@ impl Picker {
     }
     pub fn retarget(&mut self, aim: &Aim) -> Result<(), String> {
         unsafe { AllowSetForegroundWindow(self.child.id()) };
-        self.send(aim)
+        self.send(&Update { entries: None, aim: Some(aim.clone()) })
+    }
+    /// New logins for the same target, after unlocking or a background sync.
+    pub fn refresh(&mut self, entries: &[Entry], aim: &Aim) -> Result<(), String> {
+        self.send(&Update { entries: Some(entries.to_vec()), aim: Some(aim.clone()) })
     }
     pub fn pid(&self) -> u32 {
         self.child.id()
     }
-    pub fn take(&mut self) -> Option<(usize, String, u64)> {
+    pub fn take(&mut self) -> Option<(String, String, u64)> {
         self.choice.lock().unwrap().take()
     }
 }
@@ -160,12 +173,14 @@ impl Drop for Picker {
 #[derive(Default)]
 struct Inbox {
     aim: Option<Aim>,
+    entries: Option<Vec<Entry>>,
     gone: bool,
     ui: Option<egui::Context>,
 }
 
 struct View<'a> {
     entries: Vec<Entry>,
+    loading: bool,
     icons: &'a Icons,
     textures: Textures,
     aim: Aim,
@@ -213,16 +228,29 @@ impl eframe::App for View<'_> {
     }
 
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
-        let (aim, gone) = {
+        let (aim, entries, gone) = {
             let mut inbox = self.inbox.lock().unwrap();
-            (inbox.aim.take(), inbox.gone)
+            (inbox.aim.take(), inbox.entries.take(), inbox.gone)
         };
         if gone {
             ctx.send_viewport_cmd(ViewportCommand::Close);
             return;
         }
+        // A new list for the same target: keep what the user typed and where they are.
+        if let Some(entries) = entries {
+            let first = self.loading;
+            self.entries = entries;
+            self.loading = false;
+            if let Some(aim) = aim.filter(|a| a.seq == self.aim.seq) {
+                self.matches = aim.matches.clone();
+                if first {
+                    (self.all, self.selected) = initial_scope(&aim.matches, aim.previous, self.entries.len());
+                }
+                self.aim = aim;
+            }
+            self.scroll = true;
         // The hotkey pressed in another app while the picker stayed open: follow it.
-        if let Some(aim) = aim {
+        } else if let Some(aim) = aim {
             let window = aim.window as HWND;
             self.retarget(aim);
             win::center(self.hwnd, window, height(MAX_ROWS));
@@ -489,7 +517,8 @@ impl View<'_> {
             pos2(area.right() - 8., area.top() + h - FOOTER),
         );
         if visible.is_empty() {
-            centered(&p, rows.center(), "No matching logins", 14., MUTED);
+            let note = if self.loading { "Unlocking vault…" } else { "No matching logins" };
+            centered(&p, rows.center(), note, 14., MUTED);
         } else {
             let ctx = ui.ctx().clone();
             ui.scope_builder(egui::UiBuilder::new().max_rect(rows), |ui| {
@@ -575,7 +604,7 @@ impl View<'_> {
         ui.interact(place, ui.id().with("target"), Sense::hover())
             .on_hover_text(format!("{}  ·  {}", self.aim.exe, self.aim.title));
         if pick {
-            let pick = Pick { index: idx, template: action.unwrap_or(&e.template).into(), seq: self.aim.seq };
+            let pick = Pick { id: e.id.clone(), template: action.unwrap_or(&e.template).into(), seq: self.aim.seq };
             if let Ok(line) = serde_json::to_string(&pick) {
                 println!("{line}");
             }
@@ -591,18 +620,22 @@ pub fn child() -> Result<(), String> {
     let init: Init = next()
         .and_then(|l| serde_json::from_str(&l).ok())
         .ok_or("Expected the logins on stdin")?;
-    let aim: Aim = next()
-        .and_then(|l| serde_json::from_str(&l).ok())
+    let aim = next()
+        .and_then(|l| serde_json::from_str::<Update>(&l).ok())
+        .and_then(|u| u.aim)
         .ok_or("Expected a target on stdin")?;
     let inbox = Arc::new(Mutex::new(Inbox::default()));
     let reader = inbox.clone();
     std::thread::spawn(move || {
         // Blocks on the pipe: a new target or the parent's exit wakes the window.
         loop {
-            let aim = next().and_then(|l| serde_json::from_str::<Aim>(&l).ok());
+            let update = next().and_then(|l| serde_json::from_str::<Update>(&l).ok());
             let mut inbox = reader.lock().unwrap();
-            inbox.gone = aim.is_none();
-            inbox.aim = aim;
+            inbox.gone = update.is_none();
+            if let Some(update) = update {
+                inbox.aim = update.aim.or(inbox.aim.take());
+                inbox.entries = update.entries.or(inbox.entries.take());
+            }
             if let Some(ctx) = &inbox.ui {
                 ctx.request_repaint();
             }
@@ -615,6 +648,7 @@ pub fn child() -> Result<(), String> {
     let window = aim.window as HWND;
     let mut view = View {
         entries: init.entries,
+        loading: init.loading,
         icons: &icons,
         textures: Textures::default(),
         aim: Aim { title: String::new(), exe: String::new(), window: 0, matches: vec![], previous: None, seq: 0 },
