@@ -10,7 +10,6 @@ mod vault;
 mod win;
 
 use std::{
-    collections::HashMap,
     sync::{Arc, mpsc},
     time::Instant,
 };
@@ -108,7 +107,7 @@ fn serve(tray: &tray::Tray, vault: &Vault, mut next: Option<win::Target>) -> Res
         }
     });
     // Remembered by login id, so a refreshed list keeps the memory.
-    let mut recent: HashMap<String, String> = HashMap::new();
+    let mut recent = picker::Recent::new();
     let mut picker: Option<picker::Picker> = None;
     let mut target: Option<(u64, win::Target)> = None;
     let mut seq = 0;
@@ -173,7 +172,9 @@ fn serve(tray: &tray::Tray, vault: &Vault, mut next: Option<win::Target>) -> Res
                 };
                 match perform() {
                     Ok(()) => {
-                        recent.insert(target.exe.to_lowercase(), entry.id.clone());
+                        let matched = matching::Window::new(&target.title, &target.exe).ranked(&entries);
+                        let then = matched.iter().map(|&i| entries[i].id.clone()).collect();
+                        recent.insert(target.exe.to_lowercase(), (entry.id.clone(), then));
                         tray.reset();
                     }
                     Err(e) => report(&e),

@@ -81,7 +81,9 @@ try {
     @('fuzzy title','Amazn.com: Sign-In','','^1','shopper@example.test',''),
     @('no match searches all','Unknown client','steam','^1','player@example.test',''),
     @('remembered from all','Unknown client','','^2','DemoStudio!',''),
-    @('remembered after title change','Unknown client - Password','','^2','DemoStudio!','')
+    @('remembered after title change','Unknown client - Password','','^2','DemoStudio!',''),
+    @('pick outside the matches','GitHub - Sign in','^fsteam','^1','player@example.test',''),
+    @('remembered outside the matches','GitHub - Sign in','','^2','DemoStudio!','')
  )
  foreach($case in $cases){
     $label,$title,$search,$action,$expectedA,$expectedB=$case
@@ -108,7 +110,7 @@ try {
  if($second -ne $first){throw 'Hotkey opened a second picker instead of reusing the first'}
  Send-PickerInput '^1'
  Wait-UI 1500
- if($a.Text -cne 'personal@example.test'){throw "Unexpected result (stays open): '$($a.Text)'"}
+ if($a.Text -cne 'player@example.test'){throw "Unexpected result (stays open): '$($a.Text)'"}
  Write-Output 'Passed stays open and refocuses'
 } finally {
  if($form){$form.Close()}

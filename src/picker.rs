@@ -39,19 +39,22 @@ fn height(count: usize) -> f32 {
     HEADER + SECTION + ROW * count.clamp(1, MAX_ROWS) as f32 + FOOTER
 }
 
-// The last login used in this app comes first. It can come from the full vault when the
-// window matched nothing, but a browser now showing another site gets that site's logins.
+// The last login used here comes first, from the full vault if it is not among the matches.
+// Aim::new decides whether "here" still holds; see Recent.
 fn initial_scope(matches: &[usize], previous: Option<usize>, total: usize) -> (bool, usize) {
     if let Some(idx) = previous.filter(|&idx| idx < total) {
-        if let Some(row) = matches.iter().position(|&i| i == idx) {
-            return (false, row);
-        }
-        if matches.is_empty() {
-            return (true, idx);
-        }
+        return match matches.iter().position(|&i| i == idx) {
+            Some(row) => (false, row),
+            None => (true, idx),
+        };
     }
     (matches.is_empty(), 0)
 }
+
+/// The login last typed into a program, with the logins that matched its window then.
+/// A browser on another site matches other logins, so the memory only applies while the
+/// matches are the same or include the remembered login.
+pub type Recent = HashMap<String, (String, Vec<String>)>;
 
 /// Where to type: shown in the footer, and its window decides the monitor.
 #[derive(Clone, Serialize, Deserialize)]
@@ -65,17 +68,20 @@ pub struct Aim {
     seq: u64,
 }
 impl Aim {
-    /// `recent` maps a program to the id of the login last used in it.
-    pub fn new(entries: &[Entry], target: &Target, recent: &HashMap<String, String>, seq: u64) -> Self {
+    pub fn new(entries: &[Entry], target: &Target, recent: &Recent, seq: u64) -> Self {
+        let matches = matching::Window::new(&target.title, &target.exe).ranked(entries);
+        let ids: Vec<&String> = matches.iter().map(|&i| &entries[i].id).collect();
+        let previous = recent
+            .get(&target.exe.to_lowercase())
+            .filter(|(id, then)| ids.contains(&id) || then.iter().eq(ids.iter().copied()))
+            .and_then(|(id, _)| entries.iter().position(|e| &e.id == id));
         Self {
             seq,
             title: target.title.clone(),
             exe: target.exe.clone(),
             window: target.window as usize,
-            matches: matching::Window::new(&target.title, &target.exe).ranked(entries),
-            previous: recent
-                .get(&target.exe.to_lowercase())
-                .and_then(|id| entries.iter().position(|e| &e.id == id)),
+            matches,
+            previous,
         }
     }
 }
@@ -732,10 +738,26 @@ pub fn popup<A: eframe::App>(
 mod tests {
     use super::*;
     #[test]
+    fn remembers_a_login_picked_from_the_whole_vault() {
+        let entries = crate::vault::demo_entries().unwrap();
+        let github = Target::fake("GitHub - Sign in", "firefox.exe");
+        let fresh = Aim::new(&entries, &github, &Recent::new(), 1);
+        let steam = entries.iter().position(|e| e.name == "Steam").unwrap();
+        assert!(!fresh.matches.contains(&steam));
+        // Ctrl+F, pick Steam on the GitHub page: the same page brings Steam back.
+        let then = fresh.matches.iter().map(|&i| entries[i].id.clone()).collect();
+        let recent = Recent::from([("firefox.exe".into(), (entries[steam].id.clone(), then))]);
+        assert_eq!(Aim::new(&entries, &github, &recent, 2).previous, Some(steam));
+        // The same browser on another site gets that site's logins instead.
+        let amazon = Target::fake("Amazon.com: Sign-In", "firefox.exe");
+        assert_eq!(Aim::new(&entries, &amazon, &recent, 3).previous, None);
+    }
+
+    #[test]
     fn restores_across_scopes() {
         assert_eq!(initial_scope(&[4, 12, 17], Some(12), 20), (false, 1));
         assert_eq!(initial_scope(&[], Some(12), 20), (true, 12));
-        assert_eq!(initial_scope(&[1, 2], Some(12), 20), (false, 0));
+        assert_eq!(initial_scope(&[1, 2], Some(12), 20), (true, 12));
         assert_eq!(initial_scope(&[1, 2], None, 20), (false, 0));
     }
 }

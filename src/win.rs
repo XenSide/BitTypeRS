@@ -100,6 +100,10 @@ fn keypress(mods: u16, key: u16) -> Result<(), String> {
 }
 
 impl Target {
+    #[cfg(test)]
+    pub fn fake(title: &str, exe: &str) -> Self {
+        Self { window: std::ptr::null_mut(), pid: 0, title: title.into(), exe: exe.into() }
+    }
     pub fn capture() -> Option<Self> {
         unsafe {
             let window = GetForegroundWindow();
