@@ -48,11 +48,15 @@ fn run() -> Result<(), String> {
                     pending = tray.target();
                     waiting = false;
                 }
-                Event::Quit => return Ok(()),
+                Event::Quit => {
+                    log::line("exit while locked");
+                    return Ok(());
+                }
                 _ => {}
             }
         }
         waiting = true;
+        log::line("unlocking");
         let started = Instant::now();
         match Vault::open(demo).and_then(|v| Ok((v.list()?, v))) {
             Ok((entries, vault)) => {
@@ -160,7 +164,10 @@ fn serve(
                     Err(e) => report(&e),
                 }
             }
-            Event::Quit => return Ok(true),
+            Event::Quit => {
+                log::line("exit while unlocked");
+                return Ok(true);
+            }
             Event::Lock => return Ok(false),
         }
     }

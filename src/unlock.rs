@@ -53,7 +53,8 @@ pub fn ask(email: &str, server: &str, problem: &str) -> Result<Option<Zeroizing<
     drop(stdin);
     let mut password = Zeroizing::new(String::new());
     let _ = BufReader::new(child.stdout.take().unwrap()).read_line(&mut password);
-    let _ = child.wait();
+    let status = child.wait();
+    crate::log::line(&format!("unlock prompt closed: {status:?}, password entered: {}", !password.trim().is_empty()));
     let len = password.trim_end_matches(['\r', '\n']).len();
     password.truncate(len);
     Ok((!password.is_empty()).then_some(password))

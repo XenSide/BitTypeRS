@@ -85,22 +85,29 @@ fn menu(hwnd:HWND){
         let chosen=TrackPopupMenu(popup,TPM_RETURNCMD|TPM_RIGHTBUTTON|TPM_BOTTOMALIGN,pt.x,pt.y,0,hwnd,null());
         PostMessageW(hwnd,WM_NULL,0,0);
         DestroyMenu(popup);
-        match chosen{1=>signal(Event::Lock),2=>signal(Event::Quit),_=>{}}
+        match chosen{1=>signal(Event::Lock),2=>{crate::log::line("quit: tray menu");signal(Event::Quit)},_=>{}}
     }
 }
 unsafe extern "system" fn procedure(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT{
     unsafe {
         match msg{
             // The picker's own window yields no target; the open picker keeps its current one.
-            WM_HOTKEY if wp as i32==PICK=>if let Some(t)=Target::capture(){
-                TARGET.replace(Some(t));
-                signal(Event::Open)
+            WM_HOTKEY if wp as i32==PICK=>match Target::capture(){
+                Some(t)=>{
+                    crate::log::line(&format!("shortcut in {}",t.exe));
+                    TARGET.replace(Some(t));
+                    signal(Event::Open)
+                }
+                None=>crate::log::line("shortcut ignored: no usable window in front (BitTypeRS itself, or a protected process)"),
             },
             WM_HOTKEY=>signal(Event::Lock),
             WM_TIMER if wp==TIMEOUT=>signal(Event::Lock),
             WM_WTSSESSION_CHANGE if POLICY.get().on_lock && matches!(wp as u32,WTS_SESSION_LOCK|WTS_REMOTE_DISCONNECT|WTS_CONSOLE_DISCONNECT)=>signal(Event::Lock),
             WM_POWERBROADCAST if POLICY.get().on_sleep && wp as u32==PBT_APMSUSPEND=>signal(Event::Lock),
-            WM_CLOSE|WM_ENDSESSION=>signal(Event::Quit),
+            // Only a real end of session quits. Another program's WM_CLOSE must not end the
+            // tray silently, and WM_ENDSESSION with FALSE means a shutdown was cancelled.
+            WM_ENDSESSION if wp!=0=>{crate::log::line("quit: Windows session ending");signal(Event::Quit)}
+            WM_CLOSE|WM_ENDSESSION=>crate::log::line(&format!("ignored message {msg:#x} wParam {wp}")),
             PICKED=>{PICKED_PID.set(wp as u32);signal(Event::Picked)},
             REFRESHED=>signal(Event::Refreshed),
             NOTIFY if matches!(lp as u32,WM_LBUTTONUP|WM_RBUTTONUP)=>menu(hwnd),
@@ -161,7 +168,10 @@ impl Tray {
                 }
             }
             unsafe{
-                if GetMessageW(&mut msg,null_mut(),0,0)<=0{return Event::Quit}
+                if GetMessageW(&mut msg,null_mut(),0,0)<=0{
+                    crate::log::line("quit: message loop ended (WM_QUIT)");
+                    return Event::Quit
+                }
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }

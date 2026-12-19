@@ -318,7 +318,8 @@ impl Vault {
             return None;
         }
         let key = format!("user_{}_biometricSettings_biometricUnlockEnabled", self.user);
-        if desktop_state()?[&key] != serde_json::Value::Bool(true) || !crate::win::process_running("Bitwarden.exe") {
+        let hello = desktop_state().is_some_and(|state| state[&key] == serde_json::Value::Bool(true));
+        if !hello || !crate::win::process_running("Bitwarden.exe") {
             crate::log::line("desktop unlock skipped: desktop app closed or Windows Hello unlock off");
             return None;
         }
