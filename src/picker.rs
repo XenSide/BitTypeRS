@@ -184,7 +184,13 @@ struct Inbox {
     ui: Option<egui::Context>,
 }
 
+/// Startup timing for the log: process start, then window ready.
+static STARTED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+static WINDOW_MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+static BEFORE_MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+
 struct View<'a> {
+    traced: bool,
     entries: Vec<Entry>,
     loading: bool,
     icons: &'a Icons,
@@ -234,6 +240,11 @@ impl eframe::App for View<'_> {
     }
 
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        if !self.traced {
+            self.traced = true;
+            let total = STARTED.get().map_or(0, |t| t.elapsed().as_millis());
+            crate::log::line(&format!("picker window after {} ms, first frame after {total} ms (eframe started at {} ms)", WINDOW_MS.get().unwrap_or(&0), BEFORE_MS.get().unwrap_or(&0)));
+        }
         let (aim, entries, gone) = {
             let mut inbox = self.inbox.lock().unwrap();
             (inbox.aim.take(), inbox.entries.take(), inbox.gone)
@@ -621,6 +632,7 @@ impl View<'_> {
 
 /// Child process entry point: `bittypers --picker`.
 pub fn child() -> Result<(), String> {
+    STARTED.get_or_init(std::time::Instant::now);
     let mut lines = BufReader::new(std::io::stdin()).lines();
     let mut next = move || lines.next().and_then(Result::ok);
     let init: Init = next()
@@ -653,6 +665,7 @@ pub fn child() -> Result<(), String> {
     let icons = Icons::new(init.icons);
     let window = aim.window as HWND;
     let mut view = View {
+        traced: false,
         entries: init.entries,
         loading: init.loading,
         icons: &icons,
@@ -701,6 +714,7 @@ pub fn popup<A: eframe::App>(
         vsync: false,
         ..Default::default()
     };
+    BEFORE_MS.set(STARTED.get().map_or(0, |t| t.elapsed().as_millis() as u64)).ok();
     eframe::run_native(
         "BitTypeRS",
         opts,
@@ -726,6 +740,7 @@ pub fn popup<A: eframe::App>(
                 cc.egui_ctx.set_fonts(fonts);
             }
             win::capture_typing();
+            WINDOW_MS.set(STARTED.get().map_or(0, |t| t.elapsed().as_millis() as u64)).ok();
             let app = make(cc, hwnd, glass);
             cc.egui_ctx.send_viewport_cmd(ViewportCommand::Focus);
             Ok(Box::new(app))
