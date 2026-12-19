@@ -119,7 +119,6 @@ impl Focus {
 }
 
 impl Target {
-    #[cfg(test)]
     pub fn fake(title: &str, exe: &str) -> Self {
         Self { window: std::ptr::null_mut(), pid: 0, title: title.into(), exe: exe.into() }
     }

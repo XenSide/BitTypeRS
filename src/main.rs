@@ -1,4 +1,5 @@
 #![windows_subsystem = "windows"]
+mod bench;
 mod icons;
 mod log;
 mod matching;
@@ -20,7 +21,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
 fn main() {
     log::catch_panics(report);
     let result = match std::env::args().nth(1).as_deref() {
-        Some("--picker") => picker::child(),
+        Some("--bench-secondary") => bench::run(),
+        Some("--picker" | "--picker-secondary") => picker::child(),
         Some("--unlock") => unlock::child(),
         _ => run(),
     };
@@ -227,7 +229,7 @@ fn report(message: &str) {
         return;
     }
     eprintln!("{message}");
-    if !std::env::args().any(|a| a == "--demo" || a == "--picker" || a == "--unlock") {
+    if !bench::active() && !std::env::args().any(|a| a == "--demo" || a == "--picker" || a == "--unlock") {
         let text: Vec<u16> = message.encode_utf16().chain([0]).collect();
         unsafe {
             windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW(

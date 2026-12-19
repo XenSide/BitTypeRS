@@ -129,3 +129,8 @@ BitTypeRS writes timings, errors and crashes to `%LOCALAPPDATA%\BitTypeRS\bittyp
 `target\release\bittypers.exe --demo` runs against a built-in vault of fake logins, with icons from `icons.bitwarden.net`. The smoke test drives the real shortcut and picker against a throwaway Windows form and checks what lands in its fields. Quit any running BitTypeRS and KeePassXC first so the shortcut is free.
 
 [EVIDENCE.md](EVIDENCE.md) records how KeePassXC 2.8.0's auto-type was examined and where BitTypeRS differs.
+
+
+## Direct2D experiment
+
+Build with `cargo build --release --locked --features direct2d` to try the native picker. The ordinary build still uses OpenGL. See [the renderer notes](docs/direct2d.md) for measurements and the secondary-monitor test.

@@ -2,6 +2,7 @@
 //! about 100 MB after the first window, and only a process exit gives it back. The parent
 //! writes JSON lines to stdin (the logins once, then each target) and reads each choice as soon as the window hides.
 use crate::{
+    bench,
     icons::{Icons, Textures},
     matching, tray,
     vault::Entry,
@@ -23,6 +24,9 @@ use windows_sys::Win32::{
     System::Threading::CREATE_NO_WINDOW,
     UI::WindowsAndMessaging::{AllowSetForegroundWindow, PostMessageW, SetForegroundWindow, ShowWindow, WM_PAINT, SW_HIDE, SW_SHOWNOACTIVATE},
 };
+
+#[cfg(feature = "direct2d")]
+mod direct2d;
 
 pub(crate) const WIDTH: f32 = 640.;
 pub(crate) const HEADER: f32 = 58.;
@@ -115,10 +119,10 @@ pub struct Picker {
 impl Picker {
     pub fn open(entries: &[Entry], loading: bool, icons: String, aim: &Aim, notify: HWND) -> Result<Self, String> {
         let mut child = Command::new(std::env::current_exe().map_err(|e| e.to_string())?)
-            .arg("--picker")
+            .arg(if bench::active() { "--picker-secondary" } else { "--picker" })
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(if bench::active() { Stdio::inherit() } else { Stdio::null() })
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .map_err(|e| format!("Could not start the picker: {e}"))?;
@@ -210,6 +214,37 @@ struct View<'a> {
 }
 
 impl View<'_> {
+    fn receive(&mut self) -> Result<bool, ()> {
+        let (aim, entries, gone) = {
+            let mut inbox = self.inbox.lock().unwrap();
+            (inbox.aim.take(), inbox.entries.take(), inbox.gone)
+        };
+        if gone {
+            return Err(());
+        }
+        // A list refresh can arrive while hidden or coalesce with a new hotkey.
+        let first = self.loading;
+        if let Some(entries) = entries {
+            self.entries = entries;
+            self.loading = false;
+            self.scroll = true;
+        }
+        if let Some(aim) = aim {
+            if aim.seq != self.aim.seq {
+                self.retarget(aim);
+                return Ok(true);
+            } else {
+                // A refresh for this target preserves the search and selection.
+                self.matches = aim.matches.clone();
+                if first {
+                    (self.all, self.selected) = initial_scope(&aim.matches, aim.previous, self.entries.len());
+                }
+                self.aim = aim;
+            }
+        }
+        Ok(false)
+    }
+
     fn retarget(&mut self, aim: Aim) {
         (self.all, self.selected) = initial_scope(&aim.matches, aim.previous, self.entries.len());
         self.matches = aim.matches.clone();
@@ -250,11 +285,7 @@ impl eframe::App for View<'_> {
             let total = STARTED.get().map_or(0, |t| t.elapsed().as_millis());
             crate::log::line(&format!("picker window after {} ms, first frame after {total} ms (eframe started at {} ms)", WINDOW_MS.get().unwrap_or(&0), BEFORE_MS.get().unwrap_or(&0)));
         }
-        let (aim, entries, gone) = {
-            let mut inbox = self.inbox.lock().unwrap();
-            (inbox.aim.take(), inbox.entries.take(), inbox.gone)
-        };
-        if gone {
+        let Ok(changed) = self.receive() else {
             // eframe cannot finish a close cycle on a hidden HWND. If the
             // parent disappeared, there is no UI or pending result to save.
             if self.parked {
@@ -262,33 +293,22 @@ impl eframe::App for View<'_> {
             }
             ctx.send_viewport_cmd(ViewportCommand::Close);
             return;
-        }
-        // A list refresh can arrive while hidden or coalesce with a new hotkey.
-        let first = self.loading;
-        if let Some(entries) = entries {
-            self.entries = entries;
-            self.loading = false;
-            self.scroll = true;
-        }
-        if let Some(aim) = aim {
-            if aim.seq != self.aim.seq {
-                let window = aim.window as HWND;
-                self.retarget(aim);
+        };
+        if changed {
+            let window = self.aim.window as HWND;
+            if bench::active() {
+                bench::place(self.hwnd);
+            } else {
                 win::center(self.hwnd, window, height(MAX_ROWS));
-                if self.parked {
-                    self.parked = false;
-                    self.icons.attach(Some(ctx.clone()));
-                    unsafe { ShowWindow(self.hwnd, SW_SHOWNOACTIVATE) };
-                }
+            }
+            if self.parked {
+                self.parked = false;
+                self.icons.attach(Some(ctx.clone()));
+                unsafe { ShowWindow(self.hwnd, SW_SHOWNOACTIVATE) };
+            }
+            if !bench::active() {
                 unsafe { SetForegroundWindow(self.hwnd) };
                 ctx.send_viewport_cmd(ViewportCommand::Focus);
-            } else {
-                // A refresh for this target preserves the search and selection.
-                self.matches = aim.matches.clone();
-                if first {
-                    (self.all, self.selected) = initial_scope(&aim.matches, aim.previous, self.entries.len());
-                }
-                self.aim = aim;
             }
         }
         if self.parked {
@@ -336,9 +356,15 @@ impl eframe::App for View<'_> {
             self.selected = self.selected.saturating_add_signed(delta);
             self.scroll = true
         }
+        let mut submit = pick && focused;
+        if bench::active() {
+            if self.aim.seq == 1 { self.selected = 2; }
+            submit = bench::step(self.hwnd, self.aim.seq, ctx);
+            field = Some(if self.aim.seq == 1 { "{USERNAME}" } else { "{PASSWORD}" });
+        }
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
-            .show(ctx, |ui| self.content(ui, pick && focused, field));
+            .show(ctx, |ui| self.content(ui, submit, field));
     }
 }
 
@@ -641,21 +667,26 @@ impl View<'_> {
         ui.interact(place, ui.id().with("target"), Sense::hover())
             .on_hover_text(format!("{}  ·  {}", self.aim.exe, self.aim.title));
         if pick {
-            let pick = Pick { id: e.id.clone(), template: action.unwrap_or(&e.template).into(), seq: self.aim.seq };
-            if let Ok(line) = serde_json::to_string(&pick) {
-                // Hide before notifying the parent so focus can return immediately.
-                // A retarget may already be queued while this frame is drawing.
-                let pending = self.inbox.lock().unwrap();
-                if pending.gone || pending.aim.as_ref().is_some_and(|a| a.seq != self.aim.seq) {
-                    return;
-                }
-                drop(pending);
-                self.parked = true;
-                self.query.clear();
-                self.icons.attach(None);
-                unsafe { ShowWindow(self.hwnd, SW_HIDE) };
-                println!("{line}");
+            self.submit(idx, action);
+        }
+    }
+
+    fn submit(&mut self, idx: usize, action: Option<&str>) {
+        let e = &self.entries[idx];
+        let pick = Pick { id: e.id.clone(), template: action.unwrap_or(&e.template).into(), seq: self.aim.seq };
+        if let Ok(line) = serde_json::to_string(&pick) {
+            // Hide before notifying the parent so focus can return immediately.
+            // A retarget may already be queued while this frame is drawing.
+            let pending = self.inbox.lock().unwrap();
+            if pending.gone || pending.aim.as_ref().is_some_and(|a| a.seq != self.aim.seq) {
+                return;
             }
+            drop(pending);
+            self.parked = true;
+            self.query.clear();
+            self.icons.attach(None);
+            unsafe { ShowWindow(self.hwnd, SW_HIDE) };
+            println!("{line}");
         }
     }
 }
@@ -716,6 +747,10 @@ pub fn child() -> Result<(), String> {
     };
     view.retarget(aim);
     view.current_height = height(if view.all { view.entries.len() } else { view.matches.len() });
+    #[cfg(feature = "direct2d")]
+    if std::env::var_os("BITTYPERS_FORCE_GL").is_none() {
+        return direct2d::run(view).map_err(|e| e.to_string());
+    }
     popup([WIDTH, view.current_height], window, height(MAX_ROWS), |cc, hwnd, glass| {
         view.hwnd = hwnd;
         view.glass = glass;
@@ -741,7 +776,7 @@ pub fn popup<A: eframe::App>(
             .with_resizable(false)
             .with_always_on_top()
             .with_taskbar(false)
-            .with_active(true),
+            .with_active(!bench::active()),
         // NVIDIA spins the CPU waiting for vblank; frames only follow input here, so
         // without vsync a keypress costs about 2 ms of CPU instead of 6.
         vsync: false,
@@ -757,8 +792,14 @@ pub fn popup<A: eframe::App>(
                 hwnd = h.hwnd.get() as HWND;
                 glass = win::style_popup(hwnd);
                 // eframe shows the window after the first frame, so it never appears off-centre.
-                win::center(hwnd, near, max_height);
-                unsafe { SetForegroundWindow(hwnd) };
+                if bench::active() {
+                    bench::guard(hwnd);
+                } else {
+                    win::center(hwnd, near, max_height);
+                    unsafe { SetForegroundWindow(hwnd) };
+                }
+            } else if bench::active() {
+                std::process::exit(3)
             }
             let mut visuals = egui::Visuals::dark();
             visuals.selection.bg_fill = Color::from_rgb(65, 82, 123);
@@ -775,7 +816,7 @@ pub fn popup<A: eframe::App>(
             win::capture_typing();
             WINDOW_MS.set(STARTED.get().map_or(0, |t| t.elapsed().as_millis() as u64)).ok();
             let app = make(cc, hwnd, glass);
-            cc.egui_ctx.send_viewport_cmd(ViewportCommand::Focus);
+            if !bench::active() { cc.egui_ctx.send_viewport_cmd(ViewportCommand::Focus); }
             Ok(Box::new(app))
         }),
     )

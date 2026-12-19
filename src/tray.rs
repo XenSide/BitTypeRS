@@ -133,6 +133,7 @@ impl Tray {
             let hwnd=CreateWindowExW(WS_EX_TOOLWINDOW,class.lpszClassName,w!("BitTypeRS events"),0,0,0,0,0,null_mut(),null_mut(),class.hInstance,null());
             if hwnd.is_null(){return Err("Could not create the tray window.".into())}
             let tray=Self(hwnd);
+            if crate::bench::active(){return Ok(tray)}
             let hotkey=|id,mods,key:u8|RegisterHotKey(hwnd,id,mods|MOD_CONTROL|MOD_SHIFT|MOD_NOREPEAT,key.into())!=0;
             if !hotkey(LOCK,MOD_ALT,b'L'){return Err("Ctrl+Alt+Shift+L is taken. BitTypeRS may already be running.".into())}
             if !hotkey(PICK,0,b'K'){return Err(format!("{SHORTCUT} is taken by another app (KeePassXC uses it for its own Auto-Type). Close it and start BitTypeRS again."))}
@@ -196,6 +197,7 @@ impl Tray {
 impl Drop for Tray{
     fn drop(&mut self){
         unsafe{
+            if crate::bench::active(){DestroyWindow(self.0);return}
             WTSUnRegisterSessionNotification(self.0);
             Shell_NotifyIconW(NIM_DELETE,&data(self.0));
             let icon=ICON.replace(null_mut());
