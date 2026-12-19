@@ -48,20 +48,17 @@ impl Window{
         // The whole title or program named exactly like the login beats the name appearing in it.
         if !name.is_empty() && (name==self.title.trim() || name==self.exe || name==stem){return 97}
         if phrase(&self.title,&name){return 95}
-        let mut score=0;
+        // Whole words only, no typo tolerance: "Origin" must not match "Original profile".
+        // Fuzzy matching is for what the user types into the search field.
         for term in tokens(&name).chain(e.host.as_deref().into_iter().flat_map(tokens)).filter(|s|distinctive(s)){
-            for word in &self.words{
-                if term==word {return 90}
-                if term.len()>=5 && word.contains(term){score=score.max(78)}
-                else if score<65 && near(term,word){score=65}
-            }
+            if self.words.iter().any(|word|word==term){return 90}
         }
         for uri in &e.uris{
             if uri.starts_with("apptitle://") || uri.starts_with("desktopapp://"){continue}
             let host=url::Url::parse(uri).ok().and_then(|u|u.host_str().map(str::to_lowercase));
             if host.is_some_and(|h|phrase(&self.title,h.strip_prefix("www.").unwrap_or(&h))){return 95}
         }
-        score
+        0
     }
     pub fn ranked(&self,entries:&[Entry])->Vec<usize>{
         let mut scores:Vec<_>=entries.iter().enumerate().filter_map(|(i,e)|{
@@ -91,7 +88,11 @@ mod tests{
         entry.host=Some("amazon.it".into());
         entry.uris.clear();
         assert_eq!(Window::new("Amazon.it - Your orders - Mozilla Firefox","firefox.exe").score(&entry),90);
-        assert!(Window::new("Amazno login","chrome.exe").score(&entry)>0);
+        assert_eq!(Window::new("Amazno login","chrome.exe").score(&entry),0);
+        let mut origin=entry.clone();
+        origin.name="Origin".into();
+        origin.host=None;
+        assert_eq!(Window::new("Talk - YouTube — Original profile — Mozilla Firefox","firefox.exe").score(&origin),0);
         assert!(Window::new("Sign in","Amazon.exe").score(&entry)>0);
         assert_eq!(Window::new("Other account - Mozilla Firefox","firefox.exe").score(&entry),0);
         assert!(search(&entry,"amzaon"));

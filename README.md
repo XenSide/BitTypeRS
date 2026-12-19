@@ -35,7 +35,7 @@ BitTypeRS remembers the last login you used in each app until it locks. That mak
 
 A login matches when any of these fit the focused window:
 
-- A URL host or the login's name appears in the window title, with a small typo allowed. "Amazn.com: Sign-In" in a browser still finds a login for `amazon.com`.
+- A URL host or the login's name appears in the window title as whole words. "Amazon.com: Sign-In" finds a login for `amazon.com`, while a login called `Origin` does not match "Original profile". The search field is more forgiving and accepts small typos.
 - The executable matches the login name, so a login called `Steam` matches `steam.exe`.
 - A URI `apptitle://Some Title` appears in the title, or a URI `desktopapp://client.exe` names the executable. The Bitwarden desktop preview uses the same two prefixes, so one login can serve both.
 - A custom text field named **Auto-Type Window** matches the title. It takes a case-insensitive glob like `*Atlas*Sign in*`, or a regex between double slashes like `//Atlas (Dev|Prod)//`. Add the field more than once for more rules.

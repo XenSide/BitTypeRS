@@ -78,7 +78,7 @@ try {
     @('password only','GitHub - Sign in','','^2','DemoPersonal!',''),
     @('totp only','GitHub - Sign in','','^3','123456',''),
     @('cancel','GitHub - Sign in','','{ESC}','',''),
-    @('fuzzy title','Amazn.com: Sign-In','','^1','shopper@example.test',''),
+    @('site in title','Amazon.com: Sign-In','','^1','shopper@example.test',''),
     @('no match searches all','Unknown client','steam','^1','player@example.test',''),
     @('remembered from all','Unknown client','','^2','DemoStudio!',''),
     @('remembered after title change','Unknown client - Password','','^2','DemoStudio!',''),
