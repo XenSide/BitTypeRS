@@ -1,4 +1,4 @@
-//! Opt-in renderer test. No vault, hotkey, tray icon, foreground activation or input injection.
+//! Synthetic UI test. No vault, hotkey, tray icon or injected input. Passive by default.
 use crate::{
     picker::{Aim, Picker, Recent},
     tray::{Event, Tray},
@@ -20,9 +20,14 @@ pub fn active() -> bool {
     *MODE.get_or_init(|| {
         matches!(
             std::env::args().nth(1).as_deref(),
-            Some("--bench-secondary" | "--picker-secondary")
+            Some("--bench-secondary" | "--picker-secondary" | "--unlock-secondary")
         )
     })
+}
+pub fn focus() -> bool {
+    active()
+        && std::env::var_os("BITTYPERS_BENCH_FOCUS").is_some()
+        && std::env::args().nth(1).as_deref() == Some("--picker-secondary")
 }
 fn mark(seq: u64, label: &str) {
     eprintln!(
@@ -70,7 +75,7 @@ unsafe extern "system" fn constrain(
     _: usize,
 ) -> isize {
     unsafe {
-        if msg == WM_MOUSEACTIVATE {
+        if msg == WM_MOUSEACTIVATE && !focus() {
             return MA_NOACTIVATEANDEAT as isize;
         }
         if msg == WM_DISPLAYCHANGE {
@@ -95,7 +100,10 @@ unsafe extern "system" fn constrain(
             {
                 std::process::exit(7)
             }
-            pos.flags = (pos.flags | SWP_NOACTIVATE) & !SWP_NOMOVE;
+            pos.flags &= !SWP_NOMOVE;
+            if !focus() {
+                pos.flags |= SWP_NOACTIVATE;
+            }
             pos.x = area.left + (area.right - area.left - w) / 2;
             pos.y = area.top + (area.bottom - area.top - h) / 2;
         }
@@ -111,11 +119,14 @@ pub fn guard(hwnd: HWND) {
             std::process::exit(8)
         }
         let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32
-            | WS_EX_NOACTIVATE
             | WS_EX_TOOLWINDOW
-            | WS_EX_TRANSPARENT;
+            | if focus() {
+                0
+            } else {
+                WS_EX_NOACTIVATE | WS_EX_TRANSPARENT
+            };
         SetWindowLongW(hwnd, GWL_EXSTYLE, ex as i32);
-        if GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE == 0 {
+        if !focus() && GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE == 0 {
             std::process::exit(9)
         }
     }
@@ -138,7 +149,7 @@ fn verify(hwnd: HWND) {
             || r.top < a.top
             || r.right > a.right
             || r.bottom > a.bottom
-            || GetForegroundWindow() == hwnd
+            || (!focus() && GetForegroundWindow() == hwnd)
         {
             std::process::exit(11)
         }
@@ -151,29 +162,10 @@ pub fn presented(hwnd: HWND, seq: u64) {
             std::process::exit(12)
         }
     }
-    mark(seq, "flush");
-}
-pub fn step(hwnd: HWND, seq: u64, ctx: &eframe::egui::Context) -> bool {
-    thread_local! {static STAGE: std::cell::Cell<(u64,Option<Instant>)> = const {std::cell::Cell::new((0,None))};}
-    let (last, when) = STAGE.get();
-    if seq != last {
-        STAGE.set((seq, None));
-        ctx.request_repaint();
-    } else if let Some(t) = when {
-        if t.elapsed() >= Duration::from_millis(300) {
-            return true;
-        }
-        ctx.request_repaint_after(
-            Duration::from_millis(300) - t.elapsed().min(Duration::from_millis(300)),
-        );
-    } else if unsafe { IsWindowVisible(hwnd) } != 0 {
-        presented(hwnd, seq);
-        STAGE.set((seq, Some(Instant::now())));
-        ctx.request_repaint_after(Duration::from_millis(300));
-    } else {
-        ctx.request_repaint();
+    if focus() {
+        eprintln!("focus={} ", unsafe { GetForegroundWindow() == hwnd });
     }
-    false
+    mark(seq, "flush");
 }
 pub fn run() -> Result<(), String> {
     let _ = work();

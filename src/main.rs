@@ -23,7 +23,7 @@ fn main() {
     let result = match std::env::args().nth(1).as_deref() {
         Some("--bench-secondary") => bench::run(),
         Some("--picker" | "--picker-secondary") => picker::child(),
-        Some("--unlock") => unlock::child(),
+        Some("--unlock" | "--unlock-secondary") => unlock::child(),
         _ => run(),
     };
     if let Err(message) = result {

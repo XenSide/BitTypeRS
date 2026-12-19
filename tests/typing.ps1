@@ -1,5 +1,5 @@
 # Checks that the master password prompt keeps every character Windows types, including
-# AltGr results (@ # [ ] €) and dead-key results (é, ') that egui used to drop. Run from
+# AltGr results (@ # [ ] €) and dead-key results (é, ') that egui used to drop. Requires a second display. Run from
 # PowerShell 7 after `cargo build --release`. It posts WM_CHAR messages to the prompt, so it
 # never takes the keyboard focus and is safe to run while you work or play.
 Add-Type -AssemblyName System.Windows.Forms
@@ -15,7 +15,7 @@ public class Typing {
  public static IntPtr Find(uint pid) {
   IntPtr found = IntPtr.Zero;
   EnumWindows((h, l) => { uint p; GetWindowThreadProcessId(h, out p); var c = new StringBuilder(64); GetClassName(h, c, 64);
-   if (p == pid && IsWindowVisible(h) && c.ToString() == "Window Class") { found = h; return false; } return true; }, IntPtr.Zero);
+   if (p == pid && IsWindowVisible(h) && c.ToString() == "BitTypeRS.Direct2D") { found = h; return false; } return true; }, IntPtr.Zero);
   return found;
  }
 }
@@ -23,7 +23,9 @@ public class Typing {
 $ErrorActionPreference = 'Stop'
 $exe = Join-Path (Split-Path -Parent $PSScriptRoot) 'target\release\bittypers.exe'
 $expected = 'p@ss#[' + [char]0x20AC + ']' + [char]0xE9 + "'x ~"
-$info = [Diagnostics.ProcessStartInfo]::new($exe, '--unlock')
+$info = [Diagnostics.ProcessStartInfo]::new($exe, '--unlock-secondary')
+$info.CreateNoWindow = $true
+$info.Environment.Remove('BITTYPERS_BENCH_FOCUS') | Out-Null
 $info.RedirectStandardInput = $true; $info.RedirectStandardOutput = $true; $info.UseShellExecute = $false
 $info.StandardOutputEncoding = [Text.UTF8Encoding]::new($false)
 $prompt = [Diagnostics.Process]::Start($info)
@@ -34,6 +36,11 @@ try {
     while ($window -eq [IntPtr]::Zero -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 100; $window = [Typing]::Find([uint32]$prompt.Id) }
     if ($window -eq [IntPtr]::Zero) { throw 'The prompt window did not appear.' }
     Start-Sleep -Milliseconds 500
+    # Exercise selection movement and deletion before entering the Unicode case.
+    foreach ($c in 'xy'.ToCharArray()) { $null = [Typing]::PostMessageW($window, 0x0102, [IntPtr][int]$c, [IntPtr]1) }
+    $null = [Typing]::PostMessageW($window,0x100,[IntPtr]0x25,[IntPtr]1) # Left
+    $null = [Typing]::PostMessageW($window,0x100,[IntPtr]0x2e,[IntPtr]1) # Delete
+    $null = [Typing]::PostMessageW($window,0x102,[IntPtr]8,[IntPtr]1)    # Backspace
     foreach ($c in $expected.ToCharArray()) { $null = [Typing]::PostMessageW($window, 0x0102, [IntPtr][int]$c, [IntPtr]1); Start-Sleep -Milliseconds 20 }
     Start-Sleep -Milliseconds 200
     $null = [Typing]::PostMessageW($window, 0x0100, [IntPtr]0x0D, [IntPtr]0x001C0001)

@@ -89,17 +89,11 @@ Locking runs `bw lock` and forgets the login list and the per-app memory. The tr
 
 ## Performance
 
-Measured on Windows 11 with an RTX 5080, using the demo vault.
+The picker and unlock prompt use Direct2D software and DirectWrite. Windows supplies the blurred background. On a Windows 11 test machine the picker opened in a median 35.7 ms with 170 synthetic logins and used about 10.7 MiB of private memory. Those measurements exclude vault access and typing.
 
-| State | CPU | Memory (private) | Disk I/O |
-| --- | --- | --- | --- |
-| Closed, waiting for the shortcut | 0 ms over 30 s | 2.5 MB | 0 bytes over 30 s |
-| Picker open and idle | 0 ms over 10 s | about 75 MB in the picker process | 0 |
-| Picker in use | about 2 ms per keypress | same | 0 |
+After a choice, the picker hides for up to 10 seconds. Reopening it for the next field reuses the same process, window and graphics resources. The median reopen took 5.1 ms. Escape with an empty search, locking, quitting or reaching the timeout releases the process. The tray waits in `GetMessageW` between events.
 
-Nothing polls. The tray process sleeps in `GetMessageW` until Windows delivers the shortcut, a session change or the 15-minute timer. The picker redraws only on input, with no blinking caret.
-
-After a choice, the picker hides for up to 10 seconds. Reopening it during that time reuses the window and OpenGL context for the next field. This temporarily retains the picker's memory. Escape with an empty search, locking, quitting or reaching the timeout releases the process. The closed figures above apply after it exits.
+See [renderer notes and glass verification](docs/direct2d.md) for measurements and test details.
 
 BitTypeRS starts fetching the requested password or TOTP while Windows restores focus. It waits for the target to be in front and the modifier keys to be released, with a 500 ms timeout. It checks the window again before typing. The hidden picker never receives passwords or TOTP codes.
 
@@ -120,17 +114,13 @@ cargo build --release --locked
 pwsh -NoProfile -File .\tests\windows-smoke.ps1
 pwsh -NoProfile -File .\tests\perf.ps1
 pwsh -NoProfile -File .\tests\typing.ps1
+pwsh -NoProfile -File .\tests\native-picker.ps1
 ```
 
-`tests\perf.ps1` is the performance regression test. It checks idle CPU and memory, the time from shortcut to picker, CPU per keypress and memory after closing, each against a limit. `cargo test` also checks that the CLI calls of an unlock run in parallel, using a fake CLI from `examples/fake_bw.rs`. Both UI scripts skip themselves while a fullscreen app such as a game has focus. `tests\typing.ps1` checks that the master password prompt keeps AltGr and dead-key characters such as `@`, `#`, `€` and `é`. It never takes the focus.
+`tests\perf.ps1` is the performance regression test. It checks idle CPU and memory, the time from shortcut to picker, CPU per keypress and memory after closing, each against a limit. `cargo test` also checks that the CLI calls of an unlock run in parallel, using a fake CLI from `examples/fake_bw.rs`. The smoke and performance scripts skip themselves while a fullscreen app such as a game has focus. The typing and native picker scripts use a second monitor. The native picker test checks Acrylic, editing, selection and reuse. `tests\typing.ps1` checks that the master password prompt keeps AltGr and dead-key characters such as `@`, `#`, `€` and `é`. It never takes the focus.
 
 BitTypeRS writes timings, errors and crashes to `%LOCALAPPDATA%\BitTypeRS\bittypers.log`. It never logs passwords, logins or window titles.
 
 `target\release\bittypers.exe --demo` runs against a built-in vault of fake logins, with icons from `icons.bitwarden.net`. The smoke test drives the real shortcut and picker against a throwaway Windows form and checks what lands in its fields. Quit any running BitTypeRS and KeePassXC first so the shortcut is free.
 
 [EVIDENCE.md](EVIDENCE.md) records how KeePassXC 2.8.0's auto-type was examined and where BitTypeRS differs.
-
-
-## Direct2D experiment
-
-Build with `cargo build --release --locked --features direct2d` to try the native picker. The ordinary build still uses OpenGL. See [the renderer notes](docs/direct2d.md) for measurements and the secondary-monitor test.

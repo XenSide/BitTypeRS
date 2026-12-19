@@ -1,288 +1,137 @@
-//! Experimental Win32 picker. DirectWrite handles text, D2D owns the HWND surface.
-use super::{FOOTER, HEADER, MAX_ROWS, ROW, SECTION, View, WIDTH, bench, height, win};
+//! Both popups use the same event-driven Win32 window and software surface.
+mod canvas;
+mod editor;
+use super::{FOOTER, HEADER, Incoming, MAX_ROWS, ROW, SECTION, View, WIDTH, bench, height, win};
+use crate::unlock::Ask;
+use canvas::{Canvas, pixels};
+use editor::Editor;
 use std::ptr::{null, null_mut};
-use windows::{
-    Win32::{
-        Foundation::HWND as NativeHwnd,
-        Graphics::{
-            Direct2D::{Common::*, *},
-            DirectWrite::*,
-            Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
-        },
-    },
-    core::{Error, Result, w},
-};
+use windows::core::{Error, Result, w};
 use windows_sys::Win32::{
     Foundation::*,
-    Graphics::Gdi::ValidateRect,
+    Graphics::{
+        Dwm::DwmExtendFrameIntoClientArea,
+        Gdi::{InvalidateRect, ValidateRect},
+    },
     System::LibraryLoader::GetModuleHandleW,
-    UI::{HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+    UI::{Controls::MARGINS, HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 
-const INK: u32 = 0xeeeef0;
-const MUTED: u32 = 0xaaaaae;
-const DIM: u32 = 0x919195;
-const CHIPS: [(&str, &str, f32, Option<&str>); 4] = [
-    ("User", "Ctrl 1", 100., Some("{USERNAME}")),
-    ("Password", "Ctrl 2", 128., Some("{PASSWORD}")),
-    ("TOTP", "Ctrl 3", 102., Some("{TOTP}")),
-    ("Type", "Enter", 100., None),
-];
-fn color(c: u32, a: f32) -> D2D1_COLOR_F {
-    D2D1_COLOR_F {
-        r: ((c >> 16) & 255) as f32 / 255.,
-        g: ((c >> 8) & 255) as f32 / 255.,
-        b: (c & 255) as f32 / 255.,
-        a,
-    }
+enum Panel {
+    Picker(Box<View>),
+    Unlock(Ask),
 }
-fn rect(x: f32, y: f32, w: f32, h: f32) -> D2D_RECT_F {
-    D2D_RECT_F {
-        left: x,
-        top: y,
-        right: x + w,
-        bottom: y + h,
-    }
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Action {
+    Default,
+    Field(&'static str),
+    Unlock,
+    Cancel,
 }
-struct Canvas {
-    surface: ID2D1HwndRenderTarget,
-    brush: ID2D1SolidColorBrush,
-    small: IDWriteTextFormat,
-    normal: IDWriteTextFormat,
-    large: IDWriteTextFormat,
-    size: D2D_SIZE_U,
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+enum Hit {
+    #[default]
+    None,
+    Edit,
+    Scope,
+    Target,
+    Row(usize),
+    Action(Action),
 }
-impl Canvas {
-    fn new(hwnd: HWND, dpi: f32, size: D2D_SIZE_U) -> Result<Self> {
-        unsafe {
-            let d2d: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
-            let write: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-            let surface = d2d.CreateHwndRenderTarget(
-                &D2D1_RENDER_TARGET_PROPERTIES {
-                    r#type: if std::env::var_os("BITTYPERS_D2D_DEFAULT").is_none() {
-                        D2D1_RENDER_TARGET_TYPE_SOFTWARE
-                    } else {
-                        D2D1_RENDER_TARGET_TYPE_DEFAULT
-                    },
-                    pixelFormat: D2D1_PIXEL_FORMAT {
-                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                    },
-                    dpiX: dpi,
-                    dpiY: dpi,
-                    ..Default::default()
-                },
-                &D2D1_HWND_RENDER_TARGET_PROPERTIES {
-                    hwnd: NativeHwnd(hwnd),
-                    pixelSize: size,
-                    presentOptions: D2D1_PRESENT_OPTIONS_IMMEDIATELY,
-                },
-            )?;
-            let brush = surface.CreateSolidColorBrush(&color(INK, 1.), None)?;
-            let font = |size| -> Result<IDWriteTextFormat> {
-                let f = write.CreateTextFormat(
-                    w!("Segoe UI"),
-                    None,
-                    DWRITE_FONT_WEIGHT_NORMAL,
-                    DWRITE_FONT_STYLE_NORMAL,
-                    DWRITE_FONT_STRETCH_NORMAL,
-                    size,
-                    w!("en-us"),
-                )?;
-                f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-                f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
-                Ok(f)
-            };
-            Ok(Self {
-                surface,
-                brush,
-                small: font(12.5)?,
-                normal: font(14.)?,
-                large: font(18.)?,
-                size,
-            })
-        }
+struct Button {
+    x: f32,
+    width: f32,
+    label: &'static str,
+    key: &'static str,
+    action: Action,
+    primary: bool,
+}
+#[derive(Default)]
+struct Layout {
+    list: Vec<usize>,
+    offset: usize,
+    height: f32,
+    hover: Hit,
+    buttons: Vec<Button>,
+}
+impl Layout {
+    fn button(&mut self, label: &'static str, key: &'static str, width: f32, action: Action) {
+        let x = self.buttons.last().map_or(WIDTH - 12., |b| b.x) - width;
+        self.buttons.push(Button {
+            x,
+            width,
+            label,
+            key,
+            action,
+            primary: self.buttons.is_empty(),
+        })
     }
-    fn box_at(&self, r: D2D_RECT_F, radius: f32, c: u32, alpha: f32) {
-        unsafe {
-            self.brush.SetColor(&color(c, alpha));
-            self.surface.FillRoundedRectangle(
-                &D2D1_ROUNDED_RECT {
-                    rect: r,
-                    radiusX: radius,
-                    radiusY: radius,
-                },
-                &self.brush,
-            );
-        }
-    }
-    fn text(
-        &self,
-        value: &str,
-        r: D2D_RECT_F,
-        font: &IDWriteTextFormat,
-        c: u32,
-        center: bool,
-    ) -> Result<()> {
-        unsafe {
-            font.SetTextAlignment(if center {
-                DWRITE_TEXT_ALIGNMENT_CENTER
-            } else {
-                DWRITE_TEXT_ALIGNMENT_LEADING
-            })?;
-            self.brush.SetColor(&color(c, 1.));
-            self.surface.DrawText(
-                &value.encode_utf16().collect::<Vec<_>>(),
-                font,
-                &r,
-                &self.brush,
-                D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                DWRITE_MEASURING_MODE_NATURAL,
-            );
-            Ok(())
-        }
-    }
-    fn chip(&self, x: f32, y: f32, key: &str) -> Result<()> {
-        let r = rect(x, y - 10., 46., 20.);
-        self.box_at(r, 5., 0xffffff, 0.085);
-        self.text(key, r, &self.small, INK, true)
-    }
-    fn paint(&mut self, v: &View<'_>, list: &[usize], offset: usize) -> Result<()> {
-        let h = v.current_height;
-        unsafe {
-            self.surface.BeginDraw();
-            self.surface
-                .Clear(Some(&color(0x171719, if v.glass { 0.78 } else { 1. })));
-        }
-        let search = if v.query.is_empty() {
-            "Search logins…"
-        } else {
-            &v.query
-        };
-        self.text("⌕", rect(10., 0., 30., HEADER), &self.large, MUTED, true)?;
-        self.text(
-            search,
-            rect(44., 0., 435., HEADER),
-            &self.large,
-            if v.query.is_empty() { DIM } else { INK },
-            false,
-        )?;
-        self.text(
-            if v.all { "Matches" } else { "All logins" },
-            rect(486., 0., 80., HEADER),
-            &self.small,
-            MUTED,
-            true,
-        )?;
-        self.chip(576., HEADER / 2., "Ctrl F")?;
-        for y in [HEADER, h - FOOTER] {
-            self.box_at(rect(0., y, WIDTH, 1.), 0., 0xffffff, 0.08)
-        }
-        let section = if v.all {
-            "All logins".to_owned()
-        } else {
-            format!("Matches for “{}”", v.aim.title)
-        };
-        self.text(
-            &section,
-            rect(20., HEADER, 525., SECTION),
-            &self.small,
-            DIM,
-            false,
-        )?;
-        self.text(
-            &list.len().to_string(),
-            rect(575., HEADER, 60., SECTION),
-            &self.small,
-            DIM,
-            true,
-        )?;
-        if list.is_empty() {
-            self.text(
-                if v.loading {
-                    "Unlocking vault…"
-                } else {
-                    "No matches"
-                },
-                rect(20., HEADER + SECTION, 600., ROW),
-                &self.normal,
-                MUTED,
-                false,
-            )?;
-        }
-        for (row, &i) in list.iter().skip(offset).take(MAX_ROWS).enumerate() {
-            let e = &v.entries[i];
-            let y = HEADER + SECTION + row as f32 * ROW;
-            if offset + row == v.selected {
-                self.box_at(rect(8., y + 1., 624., ROW - 2.), 7., 0xffffff, 0.095);
+    fn update(&mut self, panel: &mut Panel) {
+        self.buttons.clear();
+        match panel {
+            Panel::Unlock(_) => {
+                self.height = HEADER + SECTION + FOOTER;
+                self.button("Unlock", "Enter", 112., Action::Unlock);
+                self.button("Cancel", "Esc", 110., Action::Cancel);
             }
-            let tile = rect(17., y + 8., 22., 22.);
-            let palette = [0x626bd2, 0x238f93, 0xc1653f, 0x875fc7, 0x357bc3, 0xb74d7a];
-            let hash = e
-                .name
-                .bytes()
-                .fold(0usize, |h, b| h.wrapping_mul(31).wrapping_add(b as usize));
-            self.box_at(tile, 5., palette[hash % palette.len()], 1.);
-            let letter = e
-                .name
-                .chars()
-                .find(|c| c.is_alphanumeric())
-                .unwrap_or('?')
-                .to_uppercase()
-                .to_string();
-            self.text(&letter, tile, &self.small, INK, true)?;
-            self.text(&e.name, rect(50., y, 164., ROW), &self.normal, INK, false)?;
-            self.text(&e.user, rect(224., y, 238., ROW), &self.small, MUTED, false)?;
-            self.text(
-                e.host.as_deref().unwrap_or(&e.folder),
-                rect(478., y, 146., ROW),
-                &self.small,
-                DIM,
-                false,
-            )?;
-        }
-        self.text(
-            &format!("Types into {}", v.aim.exe),
-            rect(16., h - FOOTER, 174., FOOTER),
-            &self.small,
-            DIM,
-            false,
-        )?;
-        if let Some(&idx) = list.get(v.selected) {
-            let mut x = WIDTH - 12.;
-            let cy = h - FOOTER / 2.;
-            for (label, key, width, field) in CHIPS.into_iter().rev() {
-                if !enabled(v, idx, field) {
-                    continue;
+            Panel::Picker(v) => {
+                self.list = v.visible();
+                self.height = height(self.list.len());
+                v.selected = v.selected.min(self.list.len().saturating_sub(1));
+                if v.scroll {
+                    self.offset = v.selected.saturating_sub(MAX_ROWS / 2);
+                    v.scroll = false;
                 }
-                x -= width;
-                self.box_at(rect(x + 1., cy - 16., width - 2., 32.), 6., 0xffffff, 0.045);
-                self.text(
-                    label,
-                    rect(x, cy - 16., width - 56., 32.),
-                    &self.small,
-                    if field.is_none() { INK } else { MUTED },
-                    true,
-                )?;
-                self.chip(x + width - 53., cy, key)?;
+                self.offset = self.offset.min(self.list.len().saturating_sub(MAX_ROWS));
+                if let Some(&i) = self.list.get(v.selected) {
+                    self.button("Type", "Enter", 100., Action::Default);
+                    if v.entries[i].totp {
+                        self.button("TOTP", "Ctrl 3", 102., Action::Field("{TOTP}"))
+                    }
+                    self.button("Password", "Ctrl 2", 128., Action::Field("{PASSWORD}"));
+                    if !v.entries[i].user.is_empty() {
+                        self.button("User", "Ctrl 1", 100., Action::Field("{USERNAME}"))
+                    }
+                }
             }
         }
-        unsafe { self.surface.EndDraw(None, None) }
+    }
+    fn hit(&self, x: f32, y: f32) -> Hit {
+        let unlock = self.height == HEADER + SECTION + FOOTER;
+        if y < HEADER {
+            if !unlock && (485. ..630.).contains(&x) && (12. ..46.).contains(&y) {
+                return Hit::Scope;
+            }
+            if x >= 40. && x < if unlock { 620. } else { 480. } && (10. ..48.).contains(&y) {
+                return Hit::Edit;
+            }
+        } else if y >= self.height - FOOTER {
+            if (y - (self.height - FOOTER / 2.)).abs() <= 16. {
+                for b in &self.buttons {
+                    if (b.x..b.x + b.width).contains(&x) {
+                        return Hit::Action(b.action);
+                    }
+                }
+            }
+            if !unlock && x < self.buttons.last().map_or(180., |b| b.x) {
+                return Hit::Target;
+            }
+        } else if y >= HEADER + SECTION && (8. ..632.).contains(&x) {
+            let row = self.offset + ((y - HEADER - SECTION) / ROW) as usize;
+            if row < self.list.len() {
+                return Hit::Row(row);
+            }
+        }
+        Hit::None
     }
 }
-fn enabled(v: &View<'_>, idx: usize, field: Option<&str>) -> bool {
-    match field {
-        Some("{TOTP}") => v.entries[idx].totp,
-        Some("{USERNAME}") => !v.entries[idx].user.is_empty(),
-        _ => true,
-    }
+// Read modifiers for this queued keystroke, even if the user has since released them.
+fn control_down() -> bool {
+    unsafe { GetKeyState(VK_CONTROL as i32) < 0 && GetKeyState(VK_MENU as i32) >= 0 }
 }
-fn pixels(dpi: f32, h: f32) -> D2D_SIZE_U {
-    D2D_SIZE_U {
-        width: (WIDTH * dpi / 96.).round() as u32,
-        height: (h * dpi / 96.).round() as u32,
-    }
-}
+
+const STYLE_CHANGED: u32 = WM_APP + 51;
+const MOUSE_LEAVE: u32 = 0x2a3;
 unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> isize {
     unsafe {
         match msg {
@@ -291,14 +140,66 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: usize, lp: isize) 
                 PostQuitMessage(0);
                 0
             }
+            WM_SETFOCUS => {
+                let edit = GetDlgItem(hwnd, 1);
+                if !edit.is_null() {
+                    SetFocus(edit);
+                }
+                0
+            }
+            WM_DPICHANGED => {
+                let r = *(lp as *const RECT);
+                SetWindowPos(
+                    hwnd,
+                    null_mut(),
+                    r.left,
+                    r.top,
+                    r.right - r.left,
+                    r.bottom - r.top,
+                    SWP_NOACTIVATE | SWP_NOZORDER,
+                );
+                InvalidateRect(hwnd, null(), 0);
+                0
+            }
+            WM_SETTINGCHANGE | WM_THEMECHANGED | WM_DWMCOMPOSITIONCHANGED => {
+                PostMessageW(hwnd, STYLE_CHANGED, 0, 0);
+                0
+            }
+            WM_ACTIVATE | WM_COMMAND => {
+                if msg == WM_COMMAND && (wp >> 16) as u32 == EN_SETFOCUS {
+                    HideCaret(lp as HWND);
+                }
+                if msg == WM_ACTIVATE {
+                    InvalidateRect(hwnd, null(), 0);
+                }
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
             _ => DefWindowProcW(hwnd, msg, wp, lp),
         }
     }
 }
-pub fn run(mut v: View<'_>) -> Result<()> {
+struct Window(HWND);
+impl Drop for Window {
+    fn drop(&mut self) {
+        unsafe {
+            DestroyWindow(self.0);
+        }
+    }
+}
+fn style(hwnd: HWND) -> bool {
+    let margins = MARGINS {
+        cxLeftWidth: -1,
+        cxRightWidth: -1,
+        cyTopHeight: -1,
+        cyBottomHeight: -1,
+    };
+    win::style_popup(hwnd) && unsafe { DwmExtendFrameIntoClientArea(hwnd, &margins) == 0 }
+}
+fn create() -> Result<Window> {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let class = WNDCLASSW {
+            style: CS_DBLCLKS,
             lpfnWndProc: Some(procedure),
             hInstance: GetModuleHandleW(null()),
             lpszClassName: w!("BitTypeRS.Direct2D").as_ptr(),
@@ -308,13 +209,10 @@ pub fn run(mut v: View<'_>) -> Result<()> {
         if RegisterClassW(&class) == 0 {
             return Err(Error::from_thread());
         }
-        let flags = WS_EX_TOPMOST
-            | WS_EX_TOOLWINDOW
-            | if bench::active() {
-                WS_EX_NOACTIVATE | WS_EX_TRANSPARENT
-            } else {
-                0
-            };
+        let mut flags = WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
+        if bench::active() && !bench::focus() {
+            flags |= WS_EX_NOACTIVATE | WS_EX_TRANSPARENT
+        }
         let hwnd = CreateWindowExW(
             flags,
             class.lpszClassName,
@@ -323,7 +221,7 @@ pub fn run(mut v: View<'_>) -> Result<()> {
             0,
             0,
             WIDTH as i32,
-            v.current_height as i32,
+            height(MAX_ROWS) as i32,
             null_mut(),
             null_mut(),
             class.hInstance,
@@ -332,60 +230,89 @@ pub fn run(mut v: View<'_>) -> Result<()> {
         if hwnd.is_null() {
             return Err(Error::from_thread());
         }
-        v.hwnd = hwnd;
         if bench::active() {
             bench::guard(hwnd)
-        } else {
-            win::center(hwnd, v.aim.window as HWND, height(MAX_ROWS))
         }
-        let margins = windows_sys::Win32::UI::Controls::MARGINS {
-            cxLeftWidth: -1,
-            cxRightWidth: -1,
-            cyTopHeight: -1,
-            cyBottomHeight: -1,
-        };
-        v.glass = win::style_popup(hwnd)
-            && windows_sys::Win32::Graphics::Dwm::DwmExtendFrameIntoClientArea(hwnd, &margins) == 0;
-        v.inbox.lock().unwrap().hwnd = hwnd as usize;
-        let dpi = GetDpiForWindow(hwnd) as f32;
-        let mut canvas = Canvas::new(hwnd, dpi, pixels(dpi, v.current_height))?;
+        Ok(Window(hwnd))
+    }
+}
+fn center(hwnd: HWND, panel: &Panel) {
+    if bench::active() {
+        bench::place(hwnd);
+        return;
+    }
+    let (near, h) = match panel {
+        Panel::Picker(v) => (v.aim.window, height(MAX_ROWS)),
+        Panel::Unlock(ask) => (ask.window, HEADER + SECTION + FOOTER),
+    };
+    win::center(hwnd, near as HWND, h)
+}
+pub(super) fn picker(v: View) -> Result<()> {
+    run(Panel::Picker(Box::new(v)))
+}
+pub(crate) fn unlock(ask: Ask) -> Result<()> {
+    run(Panel::Unlock(ask))
+}
+fn run(mut panel: Panel) -> Result<()> {
+    unsafe {
+        let started = std::time::Instant::now();
+        let window = create()?;
+        let hwnd = window.0;
+        let mut glass = style(hwnd);
+        let mut edit = Editor::new(hwnd, matches!(panel, Panel::Unlock(_)))?;
+        if let Panel::Picker(v) = &mut panel {
+            v.hwnd = hwnd;
+            v.inbox.lock().unwrap().hwnd = hwnd as usize;
+        }
+        let mut ui = Layout::default();
+        let mut canvas: Option<Canvas> = None;
+        let mut first = true;
         let mut opening = true;
         let mut redraw = true;
-        let mut list = Vec::new();
-        let mut offset = 0;
-        let mut pending_utf16 = None;
         let mut samples = 0;
         let stress = bench::active() && std::env::var_os("BITTYPERS_BENCH_STRESS").is_some();
+        let automatic = bench::active()
+            && matches!(panel, Panel::Picker(_))
+            && std::env::var_os("BITTYPERS_BENCH_MANUAL").is_none();
         loop {
-            let Ok(changed) = v.receive() else { break };
-            if changed {
-                v.parked = false;
-                pending_utf16 = None;
-                opening = true;
-                redraw = true;
+            if let Panel::Picker(v) = &mut panel {
+                match v.receive() {
+                    Err(()) => break,
+                    Ok(Incoming::Retarget) => {
+                        v.parked = false;
+                        edit.clear();
+                        ui.hover = Hit::None;
+                        opening = true;
+                        redraw = true;
+                    }
+                    Ok(Incoming::Refresh) => redraw = true,
+                    Ok(Incoming::Idle) => {}
+                }
+                if v.parked {
+                    redraw = false
+                }
+                if opening {
+                    v.icons.attach(Some(hwnd as usize))
+                }
             }
-            if redraw && !v.parked {
-                if bench::active() && v.aim.seq == 1 {
+            if redraw {
+                if let Panel::Picker(v) = &mut panel
+                    && automatic
+                    && v.aim.seq == 1
+                {
                     v.selected = 2
                 }
-                list = v.visible();
-                v.selected = v.selected.min(list.len().saturating_sub(1));
-                offset = v
-                    .selected
-                    .saturating_sub(MAX_ROWS / 2)
-                    .min(list.len().saturating_sub(MAX_ROWS));
-                v.current_height = height(list.len());
+                ui.update(&mut panel);
                 if opening {
-                    if bench::active() {
-                        bench::place(hwnd)
-                    } else {
-                        win::center(hwnd, v.aim.window as HWND, height(MAX_ROWS))
-                    }
+                    center(hwnd, &panel);
                 }
-                let dpi = GetDpiForWindow(hwnd) as f32;
-                let size = pixels(dpi, v.current_height);
-                if opening || size != canvas.size {
-                    SetWindowPos(
+                let dpi = GetDpiForWindow(hwnd).max(96) as f32;
+                let size = pixels(dpi, ui.height);
+                if canvas
+                    .as_ref()
+                    .is_none_or(|c| c.size != size || c.dpi != dpi)
+                {
+                    if SetWindowPos(
                         hwnd,
                         HWND_TOPMOST,
                         0,
@@ -393,25 +320,55 @@ pub fn run(mut v: View<'_>) -> Result<()> {
                         size.width as i32,
                         size.height as i32,
                         SWP_NOACTIVATE | SWP_NOMOVE,
-                    );
-                    canvas.surface.SetDpi(dpi, dpi);
-                    canvas.surface.Resize(&size)?;
-                    canvas.size = size;
-                }
-                canvas.paint(&v, &list, offset)?;
-                if opening {
-                    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                    if bench::active() {
-                        bench::presented(hwnd, v.aim.seq);
-                        if stress && v.aim.seq == 1 {
-                            SetTimer(hwnd, 2, 4000, None);
-                        } else {
-                            SetTimer(hwnd, 1, 300, None);
-                        }
-                    } else {
-                        SetForegroundWindow(hwnd);
+                    ) == 0
+                    {
+                        return Err(Error::from_thread());
+                    }
+                    if opening {
+                        center(hwnd, &panel)
+                    }
+                    if canvas.as_mut().is_none_or(|c| c.resize(dpi, size).is_err()) {
+                        canvas = Some(Canvas::new(hwnd, dpi, size)?);
                     }
                 }
+                let focused = GetForegroundWindow() == hwnd;
+                let paint =
+                    |c: &mut Canvas, edit: &mut Editor| c.paint(&panel, &ui, edit, focused, glass);
+                if let Err(e) = paint(canvas.as_mut().unwrap(), &mut edit) {
+                    if e.code().0 != D2DERR_RECREATE_TARGET {
+                        return Err(e);
+                    }
+                    let mut fresh = Canvas::new(hwnd, dpi, size)?;
+                    paint(&mut fresh, &mut edit)?;
+                    canvas = Some(fresh);
+                }
+                if opening {
+                    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                    if !bench::active() || bench::focus() {
+                        SetForegroundWindow(hwnd);
+                        SetFocus(edit.hwnd);
+                    }
+                    if bench::active() {
+                        let seq = match &panel {
+                            Panel::Picker(v) => v.aim.seq,
+                            Panel::Unlock(_) => 0,
+                        };
+                        bench::presented(hwnd, seq);
+                        if automatic && seq != 0 {
+                            if stress && seq == 1 {
+                                SetTimer(hwnd, 2, 4000, None);
+                            } else {
+                                SetTimer(hwnd, 1, 300, None);
+                            }
+                        }
+                    } else if first && matches!(panel, Panel::Picker(_)) {
+                        crate::log::line(&format!(
+                            "picker first frame after {} ms",
+                            started.elapsed().as_millis()
+                        ));
+                    }
+                }
+                first = false;
                 opening = false;
                 redraw = false;
             }
@@ -419,151 +376,246 @@ pub fn run(mut v: View<'_>) -> Result<()> {
             if GetMessageW(&mut m, null_mut(), 0, 0) <= 0 {
                 break;
             }
-            if m.hwnd != hwnd {
+            if m.hwnd != hwnd && m.hwnd != edit.hwnd {
                 TranslateMessage(&m);
                 DispatchMessageW(&m);
                 continue;
             }
-            if m.message == WM_PAINT {
+            if m.hwnd == hwnd && m.message == WM_PAINT {
                 ValidateRect(hwnd, null());
                 redraw = true;
                 continue;
             }
-            if stress && m.message == WM_TIMER && m.wParam == 2 {
-                if samples == 0 {
-                    eprintln!("stress start");
-                    SetTimer(hwnd, 2, 40, None);
-                }
-                if samples == 40 {
-                    KillTimer(hwnd, 2);
-                    eprintln!("stress done");
-                    SetTimer(hwnd, 1, 300, None);
-                } else {
-                    if samples % 2 == 0 {
-                        v.query.push('w');
-                    } else {
-                        v.query.clear();
+            if m.message == STYLE_CHANGED {
+                glass = style(hwnd);
+                redraw = true;
+                continue;
+            }
+            if let Panel::Picker(v) = &mut panel {
+                if v.parked {
+                    if !(WM_KEYFIRST..=WM_KEYLAST).contains(&m.message) {
+                        DispatchMessageW(&m);
                     }
-                    samples += 1;
+                    continue;
+                }
+                if stress && m.message == WM_TIMER && m.wParam == 2 {
+                    if samples == 0 {
+                        eprintln!("stress start");
+                        SetTimer(hwnd, 2, 40, None);
+                    }
+                    if samples == 40 {
+                        KillTimer(hwnd, 2);
+                        eprintln!("stress done");
+                        SetTimer(hwnd, 1, 300, None);
+                    } else {
+                        SetWindowTextW(
+                            edit.hwnd,
+                            if samples % 2 == 0 {
+                                w!("w").as_ptr()
+                            } else {
+                                w!("").as_ptr()
+                            },
+                        );
+                        v.query = edit.display();
+                        samples += 1;
+                        redraw = true;
+                    }
+                    continue;
+                }
+                if automatic && m.message == WM_TIMER && m.wParam == 1 {
+                    KillTimer(hwnd, 1);
+                    let field = if v.aim.seq == 1 {
+                        "{USERNAME}"
+                    } else {
+                        "{PASSWORD}"
+                    };
+                    v.submit(ui.list[v.selected], Some(field));
+                    continue;
+                }
+            }
+            if automatic && (WM_MOUSEFIRST..=WM_MOUSELAST).contains(&m.message) {
+                continue;
+            }
+            let mut action = None;
+            let mut handled = true;
+            match m.message {
+                WM_KEYDOWN | WM_CHAR | WM_DEADCHAR | WM_IME_COMPOSITION => {
+                    if (!bench::active() && GetForegroundWindow() != hwnd) || automatic {
+                        continue;
+                    }
+                    let key = if m.message == WM_KEYDOWN {
+                        m.wParam as u16
+                    } else {
+                        0
+                    };
+                    let ctrl = control_down();
+                    let mut editing = false;
+                    match (&mut panel, key) {
+                        (Panel::Picker(v), VK_ESCAPE) if !v.query.is_empty() => {
+                            edit.clear();
+                            v.query.clear();
+                            v.selected = 0;
+                            v.scroll = true;
+                        }
+                        (_, VK_ESCAPE) => break,
+                        (Panel::Unlock(_), VK_RETURN) => action = Some(Action::Unlock),
+                        (Panel::Picker(_), VK_RETURN) => action = Some(Action::Default),
+                        (Panel::Picker(v), VK_UP | VK_DOWN | VK_PRIOR | VK_NEXT) => {
+                            v.selected = v.selected.saturating_add_signed(match key {
+                                VK_UP => -1,
+                                VK_DOWN => 1,
+                                VK_PRIOR => -5,
+                                _ => 5,
+                            });
+                            v.scroll = true;
+                        }
+                        (Panel::Picker(v), 0x46) if ctrl => v.toggle(),
+                        (Panel::Picker(_), 0x31..=0x34) if ctrl => {
+                            action = Some(Action::Field(
+                                ["{USERNAME}", "{PASSWORD}", "{TOTP}", "{URL}"]
+                                    [(key - 0x31) as usize],
+                            ));
+                        }
+                        _ => editing = true,
+                    }
+                    if editing {
+                        edit.dispatch(&mut m);
+                        if let Panel::Picker(v) = &mut panel {
+                            let text = edit.display();
+                            if text != v.query {
+                                v.query = text;
+                                v.selected = 0;
+                                v.scroll = true;
+                            }
+                        }
+                    }
                     redraw = true;
                 }
-                continue;
-            }
-            if bench::active() && m.message == WM_TIMER && m.wParam == 1 {
-                KillTimer(hwnd, 1);
-                let field = if v.aim.seq == 1 {
-                    "{USERNAME}"
-                } else {
-                    "{PASSWORD}"
-                };
-                v.submit(list[v.selected], Some(field));
-                continue;
-            }
-            if !v.parked && !bench::active() && GetForegroundWindow() == hwnd {
-                match m.message {
-                    WM_KEYDOWN => {
-                        let key = m.wParam as u16;
-                        let ctrl = win::pressed(VK_CONTROL);
-                        match key {
-                            VK_ESCAPE if v.query.is_empty() => break,
-                            VK_ESCAPE => {
-                                v.query.clear();
-                                v.selected = 0;
-                            }
-                            VK_BACK => {
-                                v.query.pop();
-                                v.selected = 0;
-                            }
-                            VK_UP | VK_DOWN | VK_PRIOR | VK_NEXT => {
-                                v.selected = v.selected.saturating_add_signed(match key {
-                                    VK_UP => -1,
-                                    VK_DOWN => 1,
-                                    VK_PRIOR => -5,
-                                    _ => 5,
-                                })
-                            }
-                            0x46 if ctrl => v.toggle(),
-                            VK_RETURN | 0x31..=0x34 if key == VK_RETURN || ctrl => {
-                                let field = match key {
-                                    0x31 => Some("{USERNAME}"),
-                                    0x32 => Some("{PASSWORD}"),
-                                    0x33 => Some("{TOTP}"),
-                                    0x34 => Some("{URL}"),
-                                    _ => None,
-                                };
-                                if let Some(&i) = list.get(v.selected) {
-                                    v.submit(i, field)
-                                }
-                            }
-                            _ => {
-                                TranslateMessage(&m);
-                                DispatchMessageW(&m);
-                                continue;
-                            }
+                WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_MOUSEMOVE if m.hwnd == hwnd => {
+                    let scale = 96. / GetDpiForWindow(hwnd) as f32;
+                    let x = m.lParam as i16 as f32 * scale;
+                    let y = (m.lParam >> 16) as i16 as f32 * scale;
+                    let hit = ui.hit(x, y);
+                    if m.message == WM_MOUSEMOVE {
+                        if edit.anchor.is_some() {
+                            edit.mouse(x, false);
+                            redraw = true;
                         }
-                        redraw = true;
-                        continue;
-                    }
-                    WM_CHAR => {
-                        let c = m.wParam as u16;
-                        if (0xd800..=0xdbff).contains(&c) {
-                            pending_utf16 = Some(c);
-                            continue;
+                        if hit != ui.hover {
+                            let mut track = TRACKMOUSEEVENT {
+                                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                                dwFlags: TME_LEAVE,
+                                hwndTrack: hwnd,
+                                dwHoverTime: 0,
+                            };
+                            TrackMouseEvent(&mut track);
+                            ui.hover = hit;
+                            redraw = true;
                         }
-                        for ch in char::decode_utf16(pending_utf16.take().into_iter().chain([c]))
-                            .flatten()
-                            .filter(|ch| !ch.is_control())
-                        {
-                            v.query.push(ch);
-                            v.selected = 0;
-                        }
-                        redraw = true;
-                        continue;
-                    }
-                    WM_MOUSEWHEEL => {
-                        v.selected =
-                            v.selected
-                                .saturating_add_signed(if (m.wParam >> 16) as i16 > 0 {
-                                    -1
+                        let cursor = match hit {
+                            Hit::Edit => IDC_IBEAM,
+                            Hit::Action(_) | Hit::Scope | Hit::Row(_) => IDC_HAND,
+                            _ => IDC_ARROW,
+                        };
+                        SetCursor(LoadCursorW(null_mut(), cursor));
+                    } else {
+                        match hit {
+                            Hit::Edit => {
+                                SetFocus(edit.hwnd);
+                                if m.message == WM_LBUTTONDBLCLK {
+                                    edit.select(0, -1)
                                 } else {
-                                    1
-                                });
-                        redraw = true;
-                        continue;
-                    }
-                    WM_LBUTTONDOWN => {
-                        let scale = 96. / GetDpiForWindow(hwnd) as f32;
-                        let x = m.lParam as i16 as f32 * scale;
-                        let y = (m.lParam >> 16) as i16 as f32 * scale;
-                        if y < HEADER && x >= 480. {
-                            v.toggle()
-                        } else if y < HEADER + SECTION {
-                            SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION as usize, 0);
-                        } else if y < v.current_height - FOOTER {
-                            v.selected = offset + ((y - HEADER - SECTION) / ROW) as usize;
-                        } else if let Some(&i) = list.get(v.selected) {
-                            let mut right = WIDTH - 12.;
-                            for (_, _, width, field) in CHIPS.into_iter().rev() {
-                                if !enabled(&v, i, field) {
-                                    continue;
+                                    SetCapture(hwnd);
+                                    edit.mouse(x, true)
                                 }
-                                if (right - width..right).contains(&x) {
-                                    v.submit(i, field);
-                                    break;
+                            }
+                            Hit::Scope => {
+                                if let Panel::Picker(v) = &mut panel {
+                                    v.toggle()
                                 }
-                                right -= width;
+                            }
+                            Hit::Row(row) => {
+                                if let Panel::Picker(v) = &mut panel {
+                                    v.selected = row;
+                                    if m.message == WM_LBUTTONDBLCLK {
+                                        action = Some(Action::Default)
+                                    }
+                                }
+                            }
+                            Hit::Action(a) => action = Some(a),
+                            _ => {
+                                SendMessageW(
+                                    hwnd,
+                                    WM_NCLBUTTONDOWN,
+                                    HTCAPTION as usize,
+                                    GetMessagePos() as isize,
+                                );
                             }
                         }
                         redraw = true;
-                        continue;
+                    }
+                }
+                WM_LBUTTONUP | WM_CAPTURECHANGED => {
+                    edit.anchor = None;
+                    if GetCapture() == hwnd {
+                        ReleaseCapture();
+                    }
+                }
+                MOUSE_LEAVE => {
+                    ui.hover = Hit::None;
+                    redraw = true
+                }
+                WM_MOUSEWHEEL => {
+                    if let Panel::Picker(v) = &mut panel {
+                        let delta = if (m.wParam >> 16) as i16 > 0 { -1 } else { 1 };
+                        v.selected = v.selected.saturating_add_signed(delta);
+                        v.scroll = true;
+                        redraw = true;
+                    }
+                }
+                _ => handled = false,
+            }
+            if !handled {
+                TranslateMessage(&m);
+                DispatchMessageW(&m);
+            }
+            if let Some(a) = action {
+                match (&mut panel, a) {
+                    (_, Action::Cancel) => break,
+                    (Panel::Unlock(_), Action::Unlock) if edit.submit() => break,
+                    (Panel::Picker(v), Action::Default | Action::Field(_)) => {
+                        if let Some(&i) = ui.list.get(v.selected) {
+                            let field = if let Action::Field(s) = a {
+                                Some(s)
+                            } else {
+                                None
+                            };
+                            v.submit(i, field);
+                            edit.clear();
+                        }
                     }
                     _ => {}
                 }
             }
-            TranslateMessage(&m);
-            DispatchMessageW(&m);
         }
-        DestroyWindow(hwnd);
         Ok(())
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn prompt_buttons_use_their_painted_bounds() {
+        let mut ui = Layout::default();
+        ui.update(&mut Panel::Unlock(Ask {
+            email: String::new(),
+            server: String::new(),
+            problem: String::new(),
+            window: 0,
+        }));
+        assert_eq!(ui.hit(575., 113.), Hit::Action(Action::Unlock));
+        assert_eq!(ui.hit(450., 113.), Hit::Action(Action::Cancel));
+        assert_eq!(ui.hit(500., 27.), Hit::Edit);
+        assert_eq!(ui.hit(500., 75.), Hit::None);
     }
 }

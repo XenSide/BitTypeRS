@@ -1,38 +1,32 @@
-# Native picker experiment
+# Windows renderer
 
-The `direct2d` feature uses a Win32 popup with a Direct2D HWND render target and DirectWrite text. The software target is the default for this feature. The normal build and the unlock dialog use eframe and OpenGL.
+The picker and unlock prompt share a Win32 popup and a Direct2D software render target with premultiplied BGRA pixels. DirectWrite paints the text and maps mouse positions to characters. A native single-line edit control handles selection, undo, keyboard layout and clipboard shortcuts. In the unlock prompt, the control uses password mode. The renderer uses only its length for the masked text. Submission reads the value into zeroizing buffers for the existing pipe to the parent.
 
-Both pickers share the entry list, matching, per-app selection, pipe protocol and ten-second lifetime. The native picker supports searching, keyboard navigation, scope switching, the four field shortcuts and the default sequence. It uses initials, a simpler search editor and a different row layout. Favicon rendering, rich text editing, hover details, mixed-DPI behaviour and recovery after graphics device loss still need work.
+The picker fetches site icons asynchronously for visible rows and caches decoded pixels separately from the Direct2D bitmaps. Resizing reuses the surface. If Direct2D asks for a replacement target, the window rebuilds its drawing resources. The message loop blocks between events and uses a steady caret.
 
-## Measurements
+## Glass
 
-One Windows system, 170 synthetic entries, eight visible rows, no network icons. Medians from six interleaved runs per mode, each with a fresh picker process and three reopens.
+Windows composites the background. The popup tries the optional, undocumented acrylic accent policy through a dynamically resolved user32 function so the glass can remain visible when focus moves away. The fallback uses the standard DWM transient backdrop, which can turn solid when the window is inactive. The app uses a dark, opaque surface if transparency is disabled, high contrast is enabled or backdrop setup fails. The exact appearance can vary with the Windows build and settings.
 
-| Picker | First open | Reopen | Private memory |
-| --- | ---: | ---: | ---: |
-| OpenGL | 134.3 ms | 7.3 ms | 83.8 MiB |
-| Direct2D default target | 142.2 ms | 4.7 ms | 57.7 MiB |
-| Direct2D software | 30.3 ms | 5.2 ms | 10.6 MiB |
+![Focused native picker over a sharp red and blue split on the test display](acrylic.png)
 
-Timing starts just before spawning the picker or sending the new target. It ends after a visible frame and a DWM flush. The OpenGL instrumentation runs on the next egui update and the native instrumentation follows EndDraw and ShowWindow. Timing excludes matching, user input, vault access, focus transfer and typing. These numbers compare two picker implementations, including their different layouts and startup paths.
+The window above shows synthetic accounts. The test background changes independently of the picker. Swapping the two colours reverses the tint across the window. Alternating red and blue stripes four pixels wide blend to a nearly uniform tint. Both checks passed on the test system with the picker active and inactive.
 
-In a separate software run, 40 synthetic search changes consumed 62.5 ms of process CPU in total. CPU and I/O counters stayed unchanged across a 3 s visible idle interval and an 8.7 s hidden interval. The picker exited after the 10 s timeout. The test did not measure GPU use or exercise real applications.
+## Reproduce the checks
 
-## Repeat the test
-
-Build with `cargo build --release --locked --features direct2d`. Run the following in PowerShell with a secondary monitor connected. The test keeps the picker off the primary display and skips foreground activation, hotkeys, real input and the vault. The first choice selects the third entry. The three reopens check that it stays selected.
+On Windows 11 with a secondary monitor and transparency enabled, run these from the repository root in PowerShell 7.
 
 ```powershell
-$exe = Join-Path $PWD 'target\release\bittypers.exe'
-& $exe --bench-secondary --expiry 2>&1 | Out-Host
+cargo build --release --locked
+pwsh -NoProfile -File .\tests\native-picker.ps1
+pwsh -NoProfile -File .\tests\typing.ps1
+& .\target\release\bittypers.exe --bench-secondary --expiry 2>&1 | Out-Host
 ```
 
-The child writes a start and flush pair per opening to the combined diagnostic stream. Subtract the timestamps in microseconds. The optional `--expiry` waits for the real tray timer after the last choice. Set one of these process environment variables to `1` before launching and clear it before the next test.
+The two scripts use synthetic entries and address messages directly to the test windows. No global hotkeys, real vault, network icons or input injection are needed. The picker test samples the colour behind three blank points of the header. It also checks search corrections, list resizing, selection across a reordered refresh, mouse actions and exit when the parent closes the pipe. The typing test checks the masked editor with correction keys and Unicode input.
 
-| Variable | Effect |
-| --- | --- |
-| `BITTYPERS_FORCE_GL` | Select the original OpenGL picker |
-| `BITTYPERS_D2D_DEFAULT` | Let Direct2D choose the render target |
-| `BITTYPERS_BENCH_STRESS` | In a native benchmark, wait four seconds and toggle a search character 40 times |
+The benchmark reports paired start and flush timestamps in microseconds on the diagnostic stream. It opens 170 synthetic logins, chooses the third one and reuses the process three times. The optional `--expiry` verifies the ten-second release timer. Set `BITTYPERS_BENCH_STRESS=1` for a four-second visible pause and 40 search changes. By default the benchmark does not activate the picker. Setting `BITTYPERS_BENCH_FOCUS=1` requests activation explicitly. Check the actual foreground window before interpreting a focused capture, as Windows can decline the request.
 
-The measurements above used external samples of the child process counters. The test itself reports timing and verifies the returned selection and field.
+On one Windows 11 system, the median of five launches was 35.7 ms and the median of 15 reopens was 5.1 ms. The child used about 10.7 MiB of private memory. A separate idle check observed no increase in CPU time or I/O counts during three seconds visible and 8.7 seconds hidden. The child exited after the ten-second timer.
+
+Timing starts just before process launch or retargeting and ends after the first visible frame and a DWM flush. It excludes matching, vault operations, focus transfer and typing. These process counters do not measure graphics work in the desktop compositor.

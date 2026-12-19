@@ -256,16 +256,91 @@ fn dwm(hwnd: HWND, attribute: DWMWINDOWATTRIBUTE, value: u32) -> bool {
     unsafe { DwmSetWindowAttribute(hwnd, attribute as u32, (&raw const value).cast(), 4) == 0 }
 }
 
-/// Native Windows 11 popup: DWM rounds the corners and clips the acrylic to them.
-/// Dark mode matters: when the picker loses focus DWM swaps acrylic for a solid
-/// fallback colour, which is white in light mode and showed up as a white flash.
-/// Returns whether the acrylic backdrop is available.
+/// Keep DWM corners and a dark fallback when the backdrop is unavailable.
 pub fn style_popup(hwnd: HWND) -> bool {
     dwm(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, 1);
     dwm(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND as u32);
     dwm(hwnd, DWMWA_BORDER_COLOR, 0x0042_4242);
     dwm(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, 1);
-    dwm(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_TRANSIENTWINDOW as u32)
+    if !transparency_enabled() {
+        apply_accent(hwnd, false);
+        dwm(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_NONE as u32);
+        return false;
+    }
+    apply_accent(hwnd, true)
+        || dwm(
+            hwnd,
+            DWMWA_SYSTEMBACKDROP_TYPE,
+            DWMSBT_TRANSIENTWINDOW as u32,
+        )
+}
+
+fn transparency_enabled() -> bool {
+    use windows_sys::{
+        Win32::{System::Registry::*, UI::Accessibility::*},
+        core::w,
+    };
+    unsafe {
+        let mut hc = HIGHCONTRASTW {
+            cbSize: size_of::<HIGHCONTRASTW>() as u32,
+            ..Default::default()
+        };
+        if SystemParametersInfoW(SPI_GETHIGHCONTRAST, hc.cbSize, (&raw mut hc).cast(), 0) != 0
+            && hc.dwFlags & HCF_HIGHCONTRASTON != 0
+        {
+            return false;
+        }
+        let mut value = 1u32;
+        let mut bytes = 4;
+        let status = RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
+            w!("EnableTransparency"),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&raw mut value).cast(),
+            &mut bytes,
+        );
+        status != 0 || value != 0
+    }
+}
+
+// Request blur behind the whole popup, including while it is inactive.
+// This optional user32 export is resolved at runtime. Unsupported systems
+// can still use the standard transient backdrop or the opaque dark tint.
+fn apply_accent(hwnd: HWND, enabled: bool) -> bool {
+    use windows_sys::{
+        Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress},
+        core::{s, w},
+    };
+    #[repr(C)]
+    struct Attribute {
+        kind: u32,
+        value: *const u32,
+        bytes: usize,
+    }
+    type SetAttribute = unsafe extern "system" fn(HWND, *const Attribute) -> i32;
+    unsafe {
+        let Some(proc) = GetProcAddress(
+            GetModuleHandleW(w!("user32.dll")),
+            s!("SetWindowCompositionAttribute"),
+        ) else {
+            return false;
+        };
+        let set: SetAttribute = std::mem::transmute(proc);
+        // WCA_ACCENT_POLICY with ACCENT_ENABLE_ACRYLICBLURBEHIND
+        let policy = if enabled {
+            [4u32, 0, 0x40161414, 0]
+        } else {
+            [0; 4]
+        };
+        let attr = Attribute {
+            kind: 19,
+            value: policy.as_ptr(),
+            bytes: size_of_val(&policy),
+        };
+        set(hwnd, &attr) != 0
+    }
 }
 
 /// Center horizontally on the target's monitor; the top edge sits where a picker of
@@ -304,58 +379,6 @@ pub fn process_running(name: &str) -> bool {
         }
         CloseHandle(snapshot);
         found
-    }
-}
-
-thread_local! {
-    static TYPED: std::cell::RefCell<Vec<u16>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
-unsafe extern "system" fn on_message(code: i32, wp: usize, lp: isize) -> isize {
-    unsafe {
-        if code >= 0 && wp == PM_REMOVE as usize {
-            let msg = &*(lp as *const MSG);
-            if msg.message == WM_CHAR {
-                TYPED.with_borrow_mut(|t| t.push(msg.wParam as u16));
-            }
-        }
-        CallNextHookEx(std::ptr::null_mut(), code, wp, lp)
-    }
-}
-
-/// Records the characters Windows produces on this thread (WM_CHAR), after its own
-/// handling of AltGr and dead keys. Call once on the window's thread.
-pub fn capture_typing() {
-    unsafe { SetWindowsHookExW(WH_GETMESSAGE, Some(on_message), std::ptr::null_mut(), GetCurrentThreadId()) };
-}
-
-/// Swaps egui's text input for what Windows typed. egui drops every character typed
-/// while Ctrl is down, and AltGr is Ctrl+Alt on Windows, so "@", "#", "€" or "ß" went
-/// missing and a master password containing one never matched.
-pub fn typed_text(raw: &mut eframe::egui::RawInput) {
-    let units = TYPED.take();
-    raw.events.retain(|e| !matches!(e, eframe::egui::Event::Text(_)));
-    let text = text_from_units(&units);
-    if !text.is_empty() {
-        raw.events.push(eframe::egui::Event::Text(text));
-    }
-}
-
-fn text_from_units(units: &[u16]) -> String {
-    char::decode_utf16(units.iter().copied())
-        .filter_map(Result::ok)
-        .filter(|c| !c.is_control())
-        .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn keeps_printable_characters_only() {
-        // "a@é😀", then backspace, Ctrl+V and Enter as WM_CHAR sends them.
-        let mut units: Vec<u16> = "a@é😀".encode_utf16().collect();
-        units.extend([0x08, 0x16, 0x0d]);
-        assert_eq!(super::text_from_units(&units), "a@é😀");
     }
 }
 
