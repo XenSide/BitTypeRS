@@ -57,6 +57,8 @@ try {
     $shortcut.TargetPath = $app
     $shortcut.WorkingDirectory = $destination
     $shortcut.Save()
+    # Start with Windows. It starts locked and asks nothing until the first shortcut.
+    Set-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'BitTypeRS' -Value "`"$app`""
     Write-Output "Installed $app for $($status.serverUrl)"
 } finally {
     Pop-Location

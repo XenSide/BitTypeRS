@@ -60,7 +60,7 @@ cd BitTypeRS
 pwsh -NoProfile -File .\install.ps1 -Server https://vault.example.com
 ```
 
-The script builds BitTypeRS and installs it to `%LOCALAPPDATA%\Programs\BitTypeRS` with a Start menu shortcut. It also downloads the official Bitwarden CLI 2026.11.2 and refuses to continue unless both its SHA-256 and its Authenticode signature check out. If your server uses a certificate from a private CA, add `-RootCertificate path\to\ca.cer`. The CLI runs on Node.js, which ignores the Windows certificate store.
+The script builds BitTypeRS, installs it to `%LOCALAPPDATA%\Programs\BitTypeRS` with a Start menu shortcut and starts it with Windows. You can turn that off under Settings → Apps → Startup. It also downloads the official Bitwarden CLI 2026.11.2 and refuses to continue unless both its SHA-256 and its Authenticode signature check out. If your server uses a certificate from a private CA, add `-RootCertificate path\to\ca.cer`. The CLI runs on Node.js, which ignores the Windows certificate store.
 
 On the first install the script signs you in to the CLI in its own console, including two-step login. Start **BitTypeRS** from the Start menu. It starts locked and unlocks on the first Ctrl+Shift+K.
 
