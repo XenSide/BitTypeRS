@@ -131,7 +131,8 @@ fn report(message: &str) {
                 std::ptr::null_mut(),
                 text.as_ptr(),
                 windows_sys::core::w!("BitTypeRS"),
-                0x30,
+                // MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST: a hidden dialog blocks the shortcut.
+                0x30 | 0x1_0000 | 0x4_0000,
             );
         }
     }

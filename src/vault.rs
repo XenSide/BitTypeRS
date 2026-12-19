@@ -1,7 +1,8 @@
 use crate::sequence::{Action, DEFAULT};
 use regex::RegexBuilder;
 use std::os::windows::process::CommandExt;
-use windows_sys::Win32::System::{Console::{AllocConsole,FreeConsole},Threading::CREATE_NO_WINDOW};
+use windows_sys::Win32::System::{Console::{AllocConsole,FreeConsole,GetConsoleWindow},Threading::CREATE_NO_WINDOW};
+use windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
 use serde::Deserialize;
 use std::{
     path::PathBuf,
@@ -228,7 +229,10 @@ impl Vault {
         }
         v.server = server.trim_end_matches('/').into();
         // An interactive console exists only for the official CLI prompt.
-        let prompt=unsafe{AllocConsole()!=0};
+        let prompt = unsafe { AllocConsole() != 0 };
+        // Bring the prompt forward: it is the only way to unlock, and a console opened
+        // behind other windows looks like the shortcut does nothing.
+        unsafe { SetForegroundWindow(GetConsoleWindow()) };
         println!("BitTypeRS  -  {}",uri.host_str().unwrap_or_default());
         let action = if status["status"] == "unauthenticated" {
             println!("Sign in using the Bitwarden CLI.");
