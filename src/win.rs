@@ -1,0 +1,251 @@
+use crate::{
+    sequence::Action,
+    vault::{Entry, Values},
+};
+use std::{
+
+    thread::sleep,
+    time::{Duration, Instant},
+};
+use windows_sys::Win32::{
+    Foundation::{CloseHandle, HWND, RECT},
+    Graphics::{Dwm::*, Gdi::*},
+    UI::HiDpi::GetDpiForWindow,
+    System::Threading::*,
+    UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+};
+use zeroize::Zeroize;
+
+pub struct Target {
+    pub window: HWND,
+    pid: u32,
+    pub title: String,
+    pub exe: String,
+}
+fn title(window: HWND) -> String {
+    let mut buffer = [0; 1024];
+    let len = unsafe { GetWindowTextW(window, buffer.as_mut_ptr(), buffer.len() as i32) };
+    String::from_utf16_lossy(&buffer[..len as usize])
+}
+fn executable(pid: u32) -> Option<String> {
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return None;
+        }
+        let mut path = [0; 32768];
+        let mut len = path.len() as u32;
+        let ok = QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut len);
+        CloseHandle(process);
+        if ok == 0 {
+            return None;
+        }
+        let path = String::from_utf16_lossy(&path[..len as usize]);
+        Some(path.rsplit('\\').next()?.into())
+    }
+}
+pub fn pressed(vk: u16) -> bool {
+    unsafe { GetAsyncKeyState(vk as i32) < 0 }
+}
+fn modifiers() -> bool {
+    [VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN]
+        .into_iter()
+        .any(pressed)
+}
+fn event(key: u16, scan: u16, flags: u32) -> INPUT {
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: key,
+                wScan: scan,
+                dwFlags: flags,
+                ..Default::default()
+            },
+        },
+    }
+}
+fn send(batch: &mut [INPUT]) -> Result<(), String> {
+    let count = unsafe {
+        SendInput(
+            batch.len() as u32,
+            batch.as_ptr(),
+            size_of::<INPUT>() as i32,
+        )
+    };
+    for input in batch.iter_mut() {
+        unsafe { input.Anonymous.ki.wScan.zeroize() }
+    }
+    if count != batch.len() as u32 {
+        return Err("Windows blocked input. Check window privileges.".into());
+    }
+    Ok(())
+}
+fn keypress(mods: u16, key: u16) -> Result<(), String> {
+    let mut keys = vec![];
+    for (bit, vk) in [(1, VK_MENU), (2, VK_CONTROL), (4, VK_SHIFT), (8, VK_LWIN)] {
+        if mods & bit != 0 {
+            keys.push(vk)
+        }
+    }
+    keys.push(key);
+    let mut batch = Vec::new();
+    for &k in &keys {
+        batch.push(event(k, 0, 0))
+    }
+    for &k in keys.iter().rev() {
+        batch.push(event(k, 0, KEYEVENTF_KEYUP))
+    }
+    send(&mut batch)
+}
+
+impl Target {
+    pub fn capture() -> Option<Self> {
+        unsafe {
+            let window = GetForegroundWindow();
+            let mut pid = 0;
+            if window.is_null() || GetWindowThreadProcessId(window, &mut pid) == 0 {
+                return None;
+            }
+            let exe = executable(pid)?;
+            // The picker runs as a child process of the same executable: never a target.
+            let own = std::env::current_exe().ok()?;
+            if own.file_name().is_some_and(|n| n.eq_ignore_ascii_case(&exe)) {
+                return None;
+            }
+            Some(Self {
+                window,
+                pid,
+                title: title(window),
+                exe,
+            })
+        }
+    }
+    fn check(&self) -> Result<(), String> {
+        let mut pid = 0;
+        unsafe {
+            GetWindowThreadProcessId(self.window, &mut pid);
+            if GetForegroundWindow() != self.window
+                || self.pid != pid
+                || self.title != title(self.window)
+                || pressed(VK_ESCAPE)
+                || modifiers()
+            {
+                return Err("Cancelled. Target changed or a modifier was pressed.".into());
+            }
+        }
+        Ok(())
+    }
+    pub fn restore(&self) -> Result<(), String> {
+        unsafe {
+            SetForegroundWindow(self.window);
+        }
+        sleep(Duration::from_millis(500));
+        self.check()
+    }
+    fn pause(&self, ms: u32) -> Result<(), String> {
+        let until = Instant::now() + Duration::from_millis(ms as u64);
+        loop {
+            self.check()?;
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(());
+            }
+            sleep(left.min(Duration::from_millis(30)))
+        }
+    }
+    pub fn fill(&self, entry: &Entry, values: &Values, actions: &[Action]) -> Result<(), String> {
+        let field = |a: &Action| -> Option<&str> {
+            match a {
+                Action::Username => Some(&entry.user),
+                Action::Password => Some(&values.password),
+                Action::Totp => Some(&values.totp),
+                Action::Url => Some(&entry.url),
+                _ => None,
+            }
+        };
+        for s in actions.iter().filter_map(field) {
+            if s.is_empty() || s.chars().any(char::is_control) {
+                return Err("Field is empty or contains control characters.".into());
+            }
+        }
+        let mut delay = 25;
+        for (index, a) in actions.iter().enumerate() {
+            let last = index + 1 == actions.len();
+            self.check()?;
+            match a {
+                Action::Delay(ms) => {
+                    self.pause(*ms)?;
+                    continue;
+                }
+                Action::SetDelay(ms) => {
+                    delay = *ms;
+                    continue;
+                }
+                Action::Key(k) => keypress(0, *k)?,
+                Action::Chord { mods, key } => keypress(*mods, *key)?,
+                _ => {
+                    let s = if let Action::Text(t) = a {
+                        t.as_str()
+                    } else {
+                        field(a).unwrap()
+                    };
+                    let mut chars = s.chars().peekable();
+                    while let Some(c) = chars.next() {
+                        self.check()?;
+                        let mut buf = [0; 2];
+                        let mut batch = Vec::with_capacity(4);
+                        for &unit in c.encode_utf16(&mut buf).iter() {
+                            batch.push(event(0, unit, KEYEVENTF_UNICODE));
+                            batch.push(event(0, unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
+                        }
+                        buf.zeroize();
+                        send(&mut batch)?;
+                        if !last || chars.peek().is_some() {
+                            self.pause(delay)?;
+                        }
+                    }
+                    continue;
+                }
+            }
+            if !last {
+                self.pause(delay)?
+            }
+        }
+        Ok(())
+    }
+}
+
+fn dwm(hwnd: HWND, attribute: DWMWINDOWATTRIBUTE, value: u32) -> bool {
+    unsafe { DwmSetWindowAttribute(hwnd, attribute as u32, (&raw const value).cast(), 4) == 0 }
+}
+
+/// Native Windows 11 popup: DWM rounds the corners and clips the acrylic to them.
+/// Dark mode matters: when the picker loses focus DWM swaps acrylic for a solid
+/// fallback colour, which is white in light mode and showed up as a white flash.
+/// Returns whether the acrylic backdrop is available.
+pub fn style_popup(hwnd: HWND) -> bool {
+    dwm(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, 1);
+    dwm(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND as u32);
+    dwm(hwnd, DWMWA_BORDER_COLOR, 0x0042_4242);
+    dwm(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, 1);
+    dwm(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_TRANSIENTWINDOW as u32)
+}
+
+/// Center horizontally on the target's monitor; the top edge sits where a picker of
+/// `max_height` points would be centered, so growing or shrinking never moves it.
+pub fn center(hwnd: HWND, near: HWND, max_height: f32) {
+    unsafe {
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if GetMonitorInfoW(MonitorFromWindow(near, MONITOR_DEFAULTTONEAREST), &mut info) == 0 {
+            return;
+        }
+        let mut rect = RECT::default();
+        GetWindowRect(hwnd, &mut rect);
+        let work = info.rcWork;
+        let tall = (max_height * GetDpiForWindow(hwnd) as f32 / 96.) as i32;
+        let x = work.left + (work.right - work.left - (rect.right - rect.left)) / 2;
+        let y = work.top + (work.bottom - work.top - tall).max(0) / 2;
+        SetWindowPos(hwnd, std::ptr::null_mut(), x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+}

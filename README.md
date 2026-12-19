@@ -1,0 +1,112 @@
+# BitTypeRS
+
+KeePassXC-style auto-type for Bitwarden and Vaultwarden on Windows. Press **Ctrl+Shift+K** in any login window, pick the account, and BitTypeRS types the username and password for you.
+
+![BitTypeRS picking one of two GitHub accounts, then searching the whole vault](docs/demo.webp)
+
+The Bitwarden desktop app has its own auto-type preview, but it types the first matching login without asking. With two accounts on the same site or app you get whichever one the vault lists first. BitTypeRS opens a picker every time, the way KeePassXC does, and remembers what you chose.
+
+## How it works
+
+1. BitTypeRS sits in the notification area and listens for the global shortcut.
+2. When you press **Ctrl+Shift+K**, it notes the window you were in: its title and its executable.
+3. The picker lists the logins that match that window. Type to filter, or press **Ctrl+F** to search the whole vault.
+4. Pick a login and BitTypeRS returns focus to your window and types into it.
+
+![Two GitHub accounts match the window](docs/matches.webp)
+
+| Key | Action |
+| --- | --- |
+| Enter or double-click | Type the login's sequence (by default username, Tab, password, Enter) |
+| Ctrl+1 / Ctrl+2 / Ctrl+3 | Type only the username, the password, or the current TOTP code |
+| Ctrl+4 | Type only the URL |
+| Up, Down, Page Up, Page Down | Move the selection |
+| Ctrl+F | Switch between matching logins and the whole vault |
+| Esc | Clear the search, then close the picker |
+| Ctrl+Alt+Shift+L | Lock BitTypeRS from anywhere |
+
+The picker stays open when you click into another window, so you can drag it aside and look something up. Pressing the shortcut again in any window points the picker at that window and moves it back to the centre.
+
+BitTypeRS remembers the last login you used in each app until it locks. That makes split login pages quick: press Ctrl+1 on the username page, then on the password page reopen the picker and press Ctrl+2 without searching again.
+
+![The whole vault, with site icons](docs/all.webp)
+
+### Which logins match
+
+A login matches when any of these fit the focused window:
+
+- A URL host or the login's name appears in the window title, with a small typo allowed. "Amazn.com: Sign-In" in a browser still finds a login for `amazon.com`.
+- The executable matches the login name, so a login called `Steam` matches `steam.exe`.
+- A URI `apptitle://Some Title` appears in the title, or a URI `desktopapp://client.exe` names the executable. The Bitwarden desktop preview uses the same two prefixes, so one login can serve both.
+- A custom text field named **Auto-Type Window** matches the title. It takes a case-insensitive glob like `*Atlas*Sign in*`, or a regex between double slashes like `//Atlas (Dev|Prod)//`. Add the field more than once for more rules.
+
+If nothing matches, the picker opens on the whole vault.
+
+![Searching the whole vault](docs/search.webp)
+
+### Typing sequences
+
+A custom text field named **Auto-Type** on a login replaces its sequence. Set it to `off` to hide the login from BitTypeRS. Organization items only accept `off`.
+
+The default is `{USERNAME}{TAB}{PASSWORD}{ENTER}`, shortened when the login has only one of the two. Sequences also accept `{URL}`, `{TOTP}`, `{DELAY 500}`, `{DELAY=30}` for the gap between keys, `{TAB 2}`, `{CLEARFIELD}`, arrow keys and modifier chords such as `^a` for Ctrl+A. Field values are always typed as literal text, so a password containing `{TAB}` types those five characters. A sequence with unknown syntax fails before anything is typed. Keep secrets out of sequences: the picker shows them in a tooltip.
+
+## Install
+
+You need Windows 11, PowerShell 7 and a Rust toolchain with MSVC. Windows 10 should work with a flat window instead of rounded glass, but nobody has tested it.
+
+```powershell
+git clone https://github.com/XenSide/BitTypeRS
+cd BitTypeRS
+pwsh -NoProfile -File .\install.ps1 -Server https://vault.example.com
+```
+
+The script builds BitTypeRS and installs it to `%LOCALAPPDATA%\Programs\BitTypeRS` with a Start menu shortcut. It also downloads the official Bitwarden CLI 2026.11.2 and refuses to continue unless both its SHA-256 and its Authenticode signature check out. If your server uses a certificate from a private CA, add `-RootCertificate path\to\ca.cer`. The CLI runs on Node.js, which ignores the Windows certificate store.
+
+Start **BitTypeRS** from the Start menu. A console window opens with the official CLI prompt: sign in the first time, unlock after that. The console closes once the vault is unlocked, and the key icon's tooltip in the notification area switches from locked to ready.
+
+KeePassXC registers Ctrl+Shift+K for its own auto-type. Close KeePassXC or change its shortcut, otherwise BitTypeRS refuses to start and says which shortcut is taken.
+
+## Locking
+
+BitTypeRS uses its own CLI profile, separate from the Bitwarden desktop app, so locking one leaves the other unlocked. It locks itself:
+
+- after 15 minutes without a completed fill,
+- when you lock Windows, disconnect a remote session or put the PC to sleep,
+- when you press Ctrl+Alt+Shift+L or choose **Lock** in the tray menu.
+
+Locking runs `bw lock` and forgets the login list and the per-app memory. The tray icon stays. The next Ctrl+Shift+K asks you to unlock, then opens the picker for the window you were in. **Quit** in the tray menu locks and exits.
+
+## Performance
+
+Measured on Windows 11 with an RTX 5080, using the demo vault.
+
+| State | CPU | Memory (private) | Disk I/O |
+| --- | --- | --- | --- |
+| Closed, waiting for the shortcut | 0 ms over 30 s | 2.5 MB | 0 bytes over 30 s |
+| Picker open and idle | 0 ms over 10 s | about 75 MB in the picker process | 0 |
+| Picker in use | about 2 ms per keypress | same | 0 |
+
+Nothing polls. The tray process sleeps in `GetMessageW` until Windows delivers the shortcut, a session change or the 15-minute timer. The picker redraws only on input, with no blinking caret.
+
+The picker runs as a separate process that exits when it closes. OpenGL drivers keep around 100 MB after the first window, and only a process exit gives that memory back. The cost is about 200 ms from the shortcut to a focused picker.
+
+## Security notes
+
+- The CLI hands decrypted item data to BitTypeRS over an anonymous pipe. BitTypeRS keeps names, usernames, URLs and folders in memory for the picker and drops passwords right away. On each fill it asks the CLI for that one item again.
+- Logins marked for master password re-prompt are skipped, because the CLI cannot ask for the re-prompt.
+- Site icons come from your own server's `/icons/<domain>/icon.png` endpoint, the same one the official clients use, and are kept in memory only. Icons load only for rows on screen.
+- BitTypeRS opens no network port.
+- Typing stops if the target window changes, its title changes, or you hold Esc or any modifier key. Windows blocks simulated input into apps running as administrator unless BitTypeRS also runs elevated.
+- Like KeePassXC, BitTypeRS cannot tell which field has focus or which site a browser tab really shows. Window titles can be faked, so check the target named in the picker footer on machines you share.
+
+## Build and test
+
+```powershell
+cargo test --release --locked
+cargo build --release --locked
+pwsh -NoProfile -File .\tests\windows-smoke.ps1
+```
+
+`target\release\bittypers.exe --demo` runs against a built-in vault of fake logins, with icons from `icons.bitwarden.net`. The smoke test drives the real shortcut and picker against a throwaway Windows form and checks what lands in its fields. Quit any running BitTypeRS and KeePassXC first so the shortcut is free.
+
+[EVIDENCE.md](EVIDENCE.md) records how KeePassXC 2.8.0's auto-type was examined and where BitTypeRS differs.

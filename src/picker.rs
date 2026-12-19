@@ -1,0 +1,682 @@
+//! The picker runs in a child process (`bittypers --picker`). The OpenGL driver keeps
+//! about 100 MB after the first window, and only a process exit gives it back. The parent
+//! writes JSON lines to stdin (the logins once, then each target) and reads one pick back.
+use crate::{
+    icons::{Icons, Textures},
+    matching, tray,
+    vault::Entry,
+    win::{self, Target},
+};
+use eframe::egui::{self, Color32 as Color, Key, Modifiers, RichText, ViewportCommand};
+use egui::{FontId, Painter, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashMap,
+    io::{BufRead, BufReader, Write},
+    os::windows::process::CommandExt,
+    process::{Child, ChildStdin, Command, Stdio},
+    sync::{Arc, Mutex},
+};
+use windows_sys::Win32::{
+    Foundation::HWND,
+    System::Threading::CREATE_NO_WINDOW,
+    UI::WindowsAndMessaging::{AllowSetForegroundWindow, PostMessageW, SetForegroundWindow},
+};
+
+const WIDTH: f32 = 640.;
+const HEADER: f32 = 58.;
+const SECTION: f32 = 30.;
+const ROW: f32 = 38.;
+const FOOTER: f32 = 50.;
+const MAX_ROWS: usize = 8;
+const INK: Color = Color::from_rgb(238, 238, 240);
+const MUTED: Color = Color::from_rgb(158, 158, 163);
+const DIM: Color = Color::from_rgb(118, 118, 124);
+const HAIRLINE: Color = Color::from_rgba_premultiplied(18, 18, 18, 18);
+
+fn height(count: usize) -> f32 {
+    HEADER + SECTION + ROW * count.clamp(1, MAX_ROWS) as f32 + FOOTER
+}
+
+// The last login used in this app comes first. It can come from the full vault when the
+// window matched nothing, but a browser now showing another site gets that site's logins.
+fn initial_scope(matches: &[usize], previous: Option<usize>, total: usize) -> (bool, usize) {
+    if let Some(idx) = previous.filter(|&idx| idx < total) {
+        if let Some(row) = matches.iter().position(|&i| i == idx) {
+            return (false, row);
+        }
+        if matches.is_empty() {
+            return (true, idx);
+        }
+    }
+    (matches.is_empty(), 0)
+}
+
+/// Where to type: shown in the footer, and its window decides the monitor.
+#[derive(Serialize, Deserialize)]
+pub struct Aim {
+    title: String,
+    exe: String,
+    window: usize,
+    matches: Vec<usize>,
+    previous: Option<usize>,
+    /// Ties a pick to the target it was made for; a retarget in flight makes it stale.
+    seq: u64,
+}
+impl Aim {
+    pub fn new(entries: &[Entry], target: &Target, recent: &HashMap<String, usize>, seq: u64) -> Self {
+        Self {
+            seq,
+            title: target.title.clone(),
+            exe: target.exe.clone(),
+            window: target.window as usize,
+            matches: matching::Window::new(&target.title, &target.exe).ranked(entries),
+            previous: recent.get(&target.exe.to_lowercase()).copied(),
+        }
+    }
+}
+#[derive(Serialize, Deserialize)]
+struct Init {
+    entries: Vec<Entry>,
+    icons: String,
+}
+#[derive(Serialize, Deserialize)]
+struct Pick {
+    index: usize,
+    template: String,
+    seq: u64,
+}
+
+/// The parent's handle on an open picker. Dropping it closes the window.
+pub struct Picker {
+    child: Child,
+    stdin: ChildStdin,
+    choice: Arc<Mutex<Option<(usize, String, u64)>>>,
+}
+impl Picker {
+    pub fn open(entries: &[Entry], icons: String, aim: &Aim, notify: HWND) -> Result<Self, String> {
+        let mut child = Command::new(std::env::current_exe().map_err(|e| e.to_string())?)
+            .arg("--picker")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("Could not start the picker: {e}"))?;
+        // The hotkey gave this process the right to activate a window; pass it on.
+        unsafe { AllowSetForegroundWindow(child.id()) };
+        let stdout = child.stdout.take().unwrap();
+        let choice = Arc::new(Mutex::new(None));
+        let slot = choice.clone();
+        let notify = notify as usize;
+        let pid = child.id();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if let Ok(p) = serde_json::from_str::<Pick>(&line) {
+                    *slot.lock().unwrap() = Some((p.index, p.template, p.seq));
+                }
+            }
+            // End of output: the picker exited, with or without a choice.
+            // The pid lets the parent ignore the exit of a picker it already replaced.
+            unsafe { PostMessageW(notify as HWND, tray::PICKED, pid as usize, 0) };
+        });
+        let stdin = child.stdin.take().unwrap();
+        let mut picker = Self { child, stdin, choice };
+        picker.send(&Init { entries: entries.to_vec(), icons })?;
+        picker.send(aim)?;
+        Ok(picker)
+    }
+    fn send(&mut self, value: &impl Serialize) -> Result<(), String> {
+        let mut line = serde_json::to_vec(value).map_err(|e| e.to_string())?;
+        line.push(b'\n');
+        self.stdin
+            .write_all(&line)
+            .and_then(|_| self.stdin.flush())
+            .map_err(|_| "The picker closed unexpectedly.".into())
+    }
+    pub fn retarget(&mut self, aim: &Aim) -> Result<(), String> {
+        unsafe { AllowSetForegroundWindow(self.child.id()) };
+        self.send(aim)
+    }
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+    pub fn take(&mut self) -> Option<(usize, String, u64)> {
+        self.choice.lock().unwrap().take()
+    }
+}
+impl Drop for Picker {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Lines from the parent, picked up on the next frame.
+#[derive(Default)]
+struct Inbox {
+    aim: Option<Aim>,
+    gone: bool,
+    ui: Option<egui::Context>,
+}
+
+struct View<'a> {
+    entries: Vec<Entry>,
+    icons: &'a Icons,
+    textures: Textures,
+    aim: Aim,
+    inbox: Arc<Mutex<Inbox>>,
+    matches: Vec<usize>,
+    all: bool,
+    query: String,
+    selected: usize,
+    scroll: bool,
+    current_height: f32,
+    glass: bool,
+    hwnd: HWND,
+}
+
+impl View<'_> {
+    fn retarget(&mut self, aim: Aim) {
+        (self.all, self.selected) = initial_scope(&aim.matches, aim.previous, self.entries.len());
+        self.matches = aim.matches.clone();
+        self.aim = aim;
+        self.query.clear();
+        self.scroll = true;
+    }
+    fn visible(&self) -> Vec<usize> {
+        let test = |&i: &usize| matching::search(&self.entries[i], &self.query);
+        if self.all {
+            (0..self.entries.len()).filter(test).collect()
+        } else {
+            self.matches.iter().copied().filter(test).collect()
+        }
+    }
+    fn toggle(&mut self) {
+        self.all = !self.all;
+        self.selected = 0;
+        self.scroll = true;
+    }
+}
+
+impl eframe::App for View<'_> {
+    fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
+        [0.; 4]
+    }
+
+    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        let (aim, gone) = {
+            let mut inbox = self.inbox.lock().unwrap();
+            (inbox.aim.take(), inbox.gone)
+        };
+        if gone {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            return;
+        }
+        // The hotkey pressed in another app while the picker stayed open: follow it.
+        if let Some(aim) = aim {
+            let window = aim.window as HWND;
+            self.retarget(aim);
+            win::center(self.hwnd, window, height(MAX_ROWS));
+            unsafe { SetForegroundWindow(self.hwnd) };
+            ctx.send_viewport_cmd(ViewportCommand::Focus);
+        }
+        let focused = ctx.input(|i| i.focused);
+        let consume = |m, k| ctx.input_mut(|i| i.consume_key(m, k));
+        let key = |k| consume(Modifiers::NONE, k);
+        if key(Key::Escape) {
+            if self.query.is_empty() {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+                return;
+            }
+            self.query.clear();
+            self.selected = 0;
+        }
+        if consume(Modifiers::CTRL, Key::F) {
+            self.toggle()
+        }
+        let mut pick = key(Key::Enter);
+        let mut field = None;
+        for (k, name) in [
+            (Key::Num1, "{USERNAME}"),
+            (Key::Num2, "{PASSWORD}"),
+            (Key::Num3, "{TOTP}"),
+            (Key::Num4, "{URL}"),
+        ] {
+            if consume(Modifiers::CTRL, k) {
+                field = Some(name);
+                pick = true
+            }
+        }
+        let delta = if key(Key::ArrowDown) {
+            1
+        } else if key(Key::ArrowUp) {
+            -1
+        } else if key(Key::PageDown) {
+            5
+        } else if key(Key::PageUp) {
+            -5
+        } else {
+            0
+        };
+        if delta != 0 {
+            self.selected = self.selected.saturating_add_signed(delta);
+            self.scroll = true
+        }
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ctx, |ui| self.content(ui, pick && focused, field));
+    }
+}
+
+/// Lay out one line and return it with the box of its visible pixels. egui centres the
+/// line box, which includes ascent and descent, so capitals and digits sit off-centre.
+fn ink(p: &Painter, value: &str, size: f32, color: Color) -> (Arc<egui::Galley>, Rect) {
+    let galley = p.layout_no_wrap(value.into(), FontId::proportional(size), color);
+    let mut ink = Rect::NOTHING;
+    for row in &galley.rows {
+        for g in &row.glyphs {
+            if g.uv_rect.size.x > 0. {
+                let min = row.pos + g.pos.to_vec2() + g.uv_rect.offset;
+                ink = ink.union(Rect::from_min_size(min, g.uv_rect.size));
+            }
+        }
+    }
+    (galley, ink)
+}
+
+fn centered(p: &Painter, center: Pos2, value: &str, size: f32, color: Color) {
+    let (galley, ink) = ink(p, value, size, color);
+    if ink.is_positive() {
+        p.galley(center - ink.center().to_vec2(), galley, color);
+    }
+}
+
+/// Left-aligned, vertically centred on the ink, cut at `width`. Returns the used width.
+fn text(p: &Painter, rect: Rect, value: &str, size: f32, color: Color) -> f32 {
+    let mut job =
+        egui::text::LayoutJob::simple_singleline(value.into(), FontId::proportional(size), color);
+    job.wrap.max_width = rect.width().max(0.);
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    let galley = p.layout_job(job);
+    // Centre on the capital height so every label of one size shares a baseline,
+    // whatever descenders (g, p, @) the text has.
+    let (_, measured) = ink(p, "H", size, color);
+    let y = if measured.is_positive() {
+        rect.center().y - measured.center().y
+    } else {
+        rect.center().y - galley.size().y * 0.5
+    };
+    let width = galley.size().x;
+    p.galley(pos2(rect.left(), y), galley, color);
+    width
+}
+
+fn chip_width(p: &Painter, label: &str) -> f32 {
+    ink(p, label, 11., INK).0.size().x + 12.
+}
+
+/// A keycap: the shortcut for the label beside it.
+fn chip(p: &Painter, rect: Rect, label: &str) {
+    p.rect_filled(rect, 4., Color::from_white_alpha(16));
+    p.rect_stroke(rect, 4., Stroke::new(1., Color::from_white_alpha(26)), egui::StrokeKind::Inside);
+    centered(p, rect.center(), label, 11., MUTED);
+}
+
+/// Right-aligned single line; returns its left edge.
+fn text_right(p: &Painter, rect: Rect, value: &str, size: f32, color: Color) -> f32 {
+    let width = ink(p, value, size, color).0.size().x.min(rect.width());
+    text(p, Rect::from_min_max(pos2(rect.right() - width, rect.top()), rect.max), value, size, color);
+    rect.right() - width
+}
+
+fn row(
+    ui: &mut Ui,
+    e: &Entry,
+    chosen: bool,
+    scroll: bool,
+    icon: impl FnOnce() -> Option<egui::TextureId>,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::click());
+    if scroll {
+        response.scroll_to_me(Some(egui::Align::Center))
+    }
+    if !ui.is_rect_visible(rect) {
+        return response;
+    }
+    let p = ui.painter();
+    let cy = rect.center().y;
+    if chosen || response.hovered() {
+        p.rect_filled(rect.shrink2(vec2(0., 1.)), 7., Color::from_white_alpha(if chosen { 22 } else { 10 }));
+    }
+    let tile = Rect::from_center_size(pos2(rect.left() + 20., cy), vec2(22., 22.));
+    // Only rows on screen ask for an icon, so scrolling a large vault fetches lazily.
+    if let Some(id) = icon() {
+        p.add(
+            egui::epaint::RectShape::filled(tile, 5., Color::WHITE)
+                .with_texture(id, Rect::from_min_max(pos2(0., 0.), pos2(1., 1.))),
+        );
+    } else {
+        let colors = [
+            (98, 107, 210),
+            (35, 143, 147),
+            (193, 101, 63),
+            (135, 95, 199),
+            (53, 123, 195),
+            (183, 77, 122),
+        ];
+        let hash = e.name.bytes().fold(0usize, |acc, b| acc.wrapping_mul(31).wrapping_add(b as usize));
+        let (r, g, b) = colors[hash % colors.len()];
+        p.rect_filled(tile, 5., Color::from_rgb(r, g, b));
+        p.rect_stroke(tile, 5., Stroke::new(1., Color::from_white_alpha(40)), egui::StrokeKind::Inside);
+        let initial = e.name.chars().find(|c| c.is_alphanumeric()).unwrap_or('?').to_uppercase().to_string();
+        centered(p, tile.center(), &initial, 12.5, INK);
+    }
+    let label = |x: f32, w: f32| Rect::from_min_size(pos2(x, rect.top()), vec2(w.max(0.), ROW));
+    let start = rect.left() + 42.;
+    // Like a launcher's "Command" column: where the login belongs, quiet on the right.
+    let kind = e.host.as_deref().or((!e.folder.is_empty()).then_some(e.folder.as_str())).unwrap_or("App");
+    let kind_left = text_right(p, label(rect.right() - 170., 158.), kind, 12.5, DIM);
+    let available = kind_left - 16. - start;
+    let used = text(p, label(start, available * 0.5), &e.name, 14., INK);
+    text(p, label(start + used + 10., available - used - 10.), &e.user, 13., MUTED);
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+// DWM clips the window to rounded corners; this tint and sheen only colour the inside.
+fn backdrop(p: &Painter, area: Rect, glass: bool) {
+    let tint = if glass {
+        Color::from_rgba_unmultiplied(16, 16, 17, 150)
+    } else {
+        Color::from_rgb(22, 22, 23)
+    };
+    p.rect_filled(area, 0., tint);
+    // Light falls from the top-left corner, as on frosted glass.
+    let mut sheen = egui::Mesh::default();
+    let glow = |x: f32, y: f32| {
+        let d = ((x - area.left()) / area.width() + (y - area.top()) / area.height()) * 0.5;
+        Color::from_white_alpha(((1. - d * 1.6).max(0.) * 14.) as u8)
+    };
+    for (x, y) in [(area.left(), area.top()), (area.right(), area.top()), (area.right(), area.bottom()), (area.left(), area.bottom())] {
+        sheen.colored_vertex(pos2(x, y), glow(x, y));
+    }
+    sheen.add_triangle(0, 1, 2);
+    sheen.add_triangle(0, 2, 3);
+    p.add(sheen);
+}
+
+impl View<'_> {
+    fn search(&mut self, ui: &mut Ui, area: Rect) {
+        let at = area.left_top();
+        let p = ui.painter().clone();
+        let center = at + vec2(24., 30.);
+        let stroke = Stroke::new(1.7, MUTED);
+        p.circle_stroke(center - vec2(1.5, 1.5), 6.6, stroke);
+        p.line_segment([center + vec2(3.5, 3.5), center + vec2(8., 8.)], stroke);
+        // Says what Ctrl+F will do, like a launcher's secondary action.
+        let label = if self.all { "Matches only" } else { "Search all" };
+        let shortcut = chip_width(&p, "Ctrl F");
+        let label_width = ink(&p, label, 12.5, MUTED).0.size().x;
+        let scope = Rect::from_min_size(
+            pos2(area.right() - 26. - label_width - shortcut, at.y + 14.),
+            vec2(label_width + shortcut + 16., 30.),
+        );
+        let button = ui
+            .interact(scope, ui.id().with("scope"), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        if button.clicked() {
+            self.toggle()
+        }
+        if button.hovered() {
+            p.rect_filled(scope, 6., Color::from_white_alpha(12));
+        }
+        text(&p, Rect::from_min_size(scope.min + vec2(6., 0.), vec2(label_width, 30.)), label, 12.5, MUTED);
+        chip(
+            &p,
+            Rect::from_center_size(pos2(scope.right() - 6. - shortcut / 2., scope.center().y), vec2(shortcut, 19.)),
+            "Ctrl F",
+        );
+        let input = Rect::from_min_size(at + vec2(44., 15.), vec2(scope.left() - at.x - 50., 30.));
+        let edit = ui.put(
+            input,
+            egui::TextEdit::singleline(&mut self.query)
+                .frame(false)
+                .vertical_align(egui::Align::Center)
+                .margin(0)
+                .text_color(INK)
+                .font(FontId::proportional(18.))
+                .hint_text(RichText::new("Search logins…").color(DIM).size(18.)),
+        );
+        edit.request_focus();
+        if edit.changed() {
+            self.selected = 0;
+            self.scroll = true
+        }
+    }
+
+    fn content(&mut self, ui: &mut Ui, mut pick: bool, field: Option<&str>) {
+        let area = ui.max_rect();
+        let p = ui.painter().clone();
+        backdrop(&p, area, self.glass);
+        // Drag the window by any empty spot; the widgets below sit on top of this.
+        if ui.interact(area, ui.id().with("drag"), Sense::drag()).drag_started() {
+            ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag)
+        }
+        self.search(ui, area);
+        let visible = self.visible();
+        self.selected = self.selected.min(visible.len().saturating_sub(1));
+        let h = height(visible.len());
+        if self.current_height != h {
+            ui.ctx().send_viewport_cmd(ViewportCommand::InnerSize(vec2(WIDTH, h)));
+            self.current_height = h;
+        }
+        p.hline(area.x_range(), area.top() + HEADER, Stroke::new(1., HAIRLINE));
+        let section = if self.all { "All logins".to_string() } else { format!("Matches for “{}”", self.aim.title) };
+        let band = Rect::from_min_size(area.min + vec2(20., HEADER + 4.), vec2(area.width() - 40., SECTION - 4.));
+        text(&p, Rect::from_min_size(band.min, vec2(band.width() - 40., band.height())), &section, 12., DIM);
+        text_right(&p, band, &visible.len().to_string(), 12., DIM);
+        let rows = Rect::from_min_max(
+            area.min + vec2(8., HEADER + SECTION),
+            pos2(area.right() - 8., area.top() + h - FOOTER),
+        );
+        if visible.is_empty() {
+            centered(&p, rows.center(), "No matching logins", 14., MUTED);
+        } else {
+            let ctx = ui.ctx().clone();
+            ui.scope_builder(egui::UiBuilder::new().max_rect(rows), |ui| {
+                ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+                egui::ScrollArea::vertical()
+                    .max_height(rows.height())
+                    .auto_shrink([false, false])
+                    .animated(false)
+                    .show(ui, |ui| {
+                        for (pos, &idx) in visible.iter().enumerate() {
+                            let e = &self.entries[idx];
+                            let (textures, icons) = (&mut self.textures, self.icons);
+                            let icon = || e.host.as_deref().and_then(|h| textures.get(&ctx, icons, h));
+                            let chosen = pos == self.selected;
+                            let response = row(ui, e, chosen, chosen && self.scroll, icon);
+                            if response.clicked() {
+                                self.selected = pos
+                            }
+                            if response.double_clicked() {
+                                self.selected = pos;
+                                pick = true
+                            }
+                        }
+                    });
+            });
+            self.scroll = false;
+        }
+        let footer = Rect::from_min_max(pos2(area.left() + 16., rows.bottom() + 1.), pos2(area.right() - 10., area.bottom()));
+        p.hline(area.x_range(), footer.top(), Stroke::new(1., HAIRLINE));
+        let Some(&idx) = visible.get(self.selected) else {
+            return;
+        };
+        let e = &self.entries[idx];
+        let mut action = field;
+        // Lay the actions out right to left, then draw them on one pill.
+        let mut right = footer.right() - 6.;
+        let mut placed = vec![];
+        for (label, shortcut, value, enabled) in [
+            ("Type", "Enter", "", true),
+            ("TOTP", "Ctrl 3", "{TOTP}", e.totp),
+            ("Password", "Ctrl 2", "{PASSWORD}", true),
+            ("User", "Ctrl 1", "{USERNAME}", !e.user.is_empty()),
+        ] {
+            if !enabled {
+                continue;
+            }
+            let label_width = ink(&p, label, 12.5, MUTED).0.size().x;
+            let key = chip_width(&p, shortcut);
+            let rect = Rect::from_min_max(
+                pos2(right - label_width - key - 22., footer.center().y - 14.),
+                pos2(right, footer.center().y + 14.),
+            );
+            right = rect.left();
+            placed.push((rect, label, label_width, shortcut, key, value));
+        }
+        let pill = Rect::from_min_max(pos2(right - 4., footer.center().y - 17.), pos2(footer.right(), footer.center().y + 17.));
+        p.rect_filled(pill, 9., Color::from_white_alpha(8));
+        p.rect_stroke(pill, 9., Stroke::new(1., Color::from_white_alpha(20)), egui::StrokeKind::Inside);
+        for (n, (rect, label, label_width, shortcut, key, value)) in placed.into_iter().enumerate() {
+            let button = ui
+                .interact(rect, ui.id().with(label), Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if button.hovered() {
+                p.rect_filled(rect, 6., Color::from_white_alpha(12));
+            }
+            if n > 0 {
+                p.vline(rect.right(), rect.y_range().shrink(6.), Stroke::new(1., HAIRLINE));
+            }
+            let primary = value.is_empty();
+            let tone = if primary { INK } else { MUTED };
+            text(&p, Rect::from_min_size(rect.min + vec2(9., 0.), vec2(label_width, rect.height())), label, 12.5, tone);
+            chip(&p, Rect::from_center_size(pos2(rect.right() - 8. - key / 2., rect.center().y), vec2(key, 19.)), shortcut);
+            if button.clicked() {
+                pick = true;
+                action = if primary { None } else { Some(value) };
+            }
+            if primary {
+                button.on_hover_text(&e.template);
+            }
+        }
+        let place = Rect::from_min_max(footer.min, pos2(pill.left() - 10., footer.bottom()));
+        text(&p, place, &format!("Types into {}", self.aim.exe), 12.5, DIM);
+        ui.interact(place, ui.id().with("target"), Sense::hover())
+            .on_hover_text(format!("{}  ·  {}", self.aim.exe, self.aim.title));
+        if pick {
+            let pick = Pick { index: idx, template: action.unwrap_or(&e.template).into(), seq: self.aim.seq };
+            if let Ok(line) = serde_json::to_string(&pick) {
+                println!("{line}");
+            }
+            ui.ctx().send_viewport_cmd(ViewportCommand::Close);
+        }
+    }
+}
+
+/// Child process entry point: `bittypers --picker`.
+pub fn child() -> Result<(), String> {
+    let mut lines = BufReader::new(std::io::stdin()).lines();
+    let mut next = move || lines.next().and_then(Result::ok);
+    let init: Init = next()
+        .and_then(|l| serde_json::from_str(&l).ok())
+        .ok_or("Expected the logins on stdin")?;
+    let aim: Aim = next()
+        .and_then(|l| serde_json::from_str(&l).ok())
+        .ok_or("Expected a target on stdin")?;
+    let inbox = Arc::new(Mutex::new(Inbox::default()));
+    let reader = inbox.clone();
+    std::thread::spawn(move || {
+        // Blocks on the pipe: a new target or the parent's exit wakes the window.
+        loop {
+            let aim = next().and_then(|l| serde_json::from_str::<Aim>(&l).ok());
+            let mut inbox = reader.lock().unwrap();
+            inbox.gone = aim.is_none();
+            inbox.aim = aim;
+            if let Some(ctx) = &inbox.ui {
+                ctx.request_repaint();
+            }
+            if inbox.gone {
+                return;
+            }
+        }
+    });
+    let icons = Icons::new(init.icons);
+    let window = aim.window as HWND;
+    let mut view = View {
+        entries: init.entries,
+        icons: &icons,
+        textures: Textures::default(),
+        aim: Aim { title: String::new(), exe: String::new(), window: 0, matches: vec![], previous: None, seq: 0 },
+        inbox: inbox.clone(),
+        matches: vec![],
+        all: false,
+        query: String::new(),
+        selected: 0,
+        scroll: true,
+        current_height: 0.,
+        glass: false,
+        hwnd: std::ptr::null_mut(),
+    };
+    view.retarget(aim);
+    view.current_height = height(if view.all { view.entries.len() } else { view.matches.len() });
+    let opts = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([WIDTH, view.current_height])
+            .with_decorations(false)
+            .with_transparent(true)
+            .with_resizable(false)
+            .with_always_on_top()
+            .with_taskbar(false)
+            .with_active(true),
+        // NVIDIA spins the CPU waiting for vblank; frames only follow input here, so
+        // without vsync a keypress costs about 2 ms of CPU instead of 6.
+        vsync: false,
+        ..Default::default()
+    };
+    eframe::run_native(
+        "BitTypeRS",
+        opts,
+        Box::new(|cc| {
+            if let Ok(RawWindowHandle::Win32(h)) = cc.window_handle().map(|h| h.as_raw()) {
+                view.hwnd = h.hwnd.get() as HWND;
+                view.glass = win::style_popup(view.hwnd);
+                // eframe shows the window after the first frame, so it never appears off-centre.
+                win::center(view.hwnd, window, height(MAX_ROWS));
+                unsafe { SetForegroundWindow(view.hwnd) };
+            }
+            let mut visuals = egui::Visuals::dark();
+            visuals.selection.bg_fill = Color::from_rgb(65, 82, 123);
+            visuals.selection.stroke.color = INK;
+            // A blinking caret repaints twice a second; a steady one costs nothing.
+            visuals.text_cursor.blink = false;
+            cc.egui_ctx.set_visuals(visuals);
+            let mut fonts = egui::FontDefinitions::default();
+            if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\segoeui.ttf") {
+                fonts.font_data.insert("segoe".into(), Arc::new(egui::FontData::from_owned(bytes)));
+                fonts.families.get_mut(&egui::FontFamily::Proportional).unwrap().insert(0, "segoe".into());
+                cc.egui_ctx.set_fonts(fonts);
+            }
+            inbox.lock().unwrap().ui = Some(cc.egui_ctx.clone());
+            icons.attach(Some(cc.egui_ctx.clone()));
+            cc.egui_ctx.send_viewport_cmd(ViewportCommand::Focus);
+            Ok(Box::new(view))
+        }),
+    )
+    .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn restores_across_scopes() {
+        assert_eq!(initial_scope(&[4, 12, 17], Some(12), 20), (false, 1));
+        assert_eq!(initial_scope(&[], Some(12), 20), (true, 12));
+        assert_eq!(initial_scope(&[1, 2], Some(12), 20), (false, 0));
+        assert_eq!(initial_scope(&[1, 2], None, 20), (false, 0));
+    }
+}

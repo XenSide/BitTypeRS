@@ -1,0 +1,9 @@
+[
+ {"id":"1","name":"GitHub","login":{"username":"personal@example.test","password":"demo","totp":"JBSWY3DPEHPK3PXP","uris":[{"uri":"https://github.com/login"}]}},
+ {"id":"2","name":"GitHub","login":{"username":"work@example.test","password":"demo","uris":[{"uri":"https://github.com/login"}]}},
+ {"id":"3","name":"Amazon","login":{"username":"shopper@example.test","password":"demo","uris":[{"uri":"https://www.amazon.com"}]}},
+ {"id":"4","name":"Discord","login":{"username":"gamer@example.test","password":"demo","totp":"JBSWY3DPEHPK3PXP","uris":[{"uri":"https://discord.com/login"}]}},
+ {"id":"5","name":"Steam","login":{"username":"player@example.test","password":"demo","uris":[{"uri":"https://store.steampowered.com"}]}},
+ {"id":"6","name":"Reddit","login":{"username":"reader@example.test","password":"demo","uris":[{"uri":"https://www.reddit.com"}]}},
+ {"id":"7","name":"Atlas Studio","login":{"username":"artist@example.test","password":"demo","uris":[{"uri":"desktopapp://atlas.exe"}]}}
+]
