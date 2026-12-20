@@ -33,6 +33,7 @@ enum Hit {
     #[default]
     None,
     Edit,
+    Eye,
     Scope,
     Target,
     Row(usize),
@@ -102,7 +103,10 @@ impl Layout {
             if !unlock && (485. ..630.).contains(&x) && (12. ..46.).contains(&y) {
                 return Hit::Scope;
             }
-            if x >= 40. && x < if unlock { 620. } else { 480. } && (10. ..48.).contains(&y) {
+            if unlock && (586. ..622.).contains(&x) && (10. ..46.).contains(&y) {
+                return Hit::Eye;
+            }
+            if x >= 40. && x < if unlock { 586. } else { 480. } && (10. ..48.).contains(&y) {
                 return Hit::Edit;
             }
         } else if y >= self.height - FOOTER {
@@ -332,6 +336,10 @@ fn run(mut panel: Panel) -> Result<()> {
                     }
                 }
                 let focused = GetForegroundWindow() == hwnd;
+                // The Tab release goes to another window after a click or Alt+Tab away.
+                if !focused && !bench::active() {
+                    edit.peek = false
+                }
                 let paint =
                     |c: &mut Canvas, edit: &mut Editor| c.paint(&panel, &ui, edit, focused, glass);
                 if let Err(e) = paint(canvas.as_mut().unwrap(), &mut edit) {
@@ -416,7 +424,7 @@ fn run(mut panel: Panel) -> Result<()> {
                                 w!("").as_ptr()
                             },
                         );
-                        v.query = edit.display();
+                        v.query = edit.display().to_string();
                         samples += 1;
                         redraw = true;
                     }
@@ -459,6 +467,8 @@ fn run(mut panel: Panel) -> Result<()> {
                         }
                         (_, VK_ESCAPE) => break,
                         (Panel::Unlock(_), VK_RETURN) => action = Some(Action::Unlock),
+                        // Not dispatched, so no tab character reaches the field.
+                        (Panel::Unlock(_), VK_TAB) => edit.peek = true,
                         (Panel::Picker(_), VK_RETURN) => action = Some(Action::Default),
                         (Panel::Picker(v), VK_UP | VK_DOWN | VK_PRIOR | VK_NEXT) => {
                             v.selected = v.selected.saturating_add_signed(match key {
@@ -482,8 +492,8 @@ fn run(mut panel: Panel) -> Result<()> {
                         edit.dispatch(&mut m);
                         if let Panel::Picker(v) = &mut panel {
                             let text = edit.display();
-                            if text != v.query {
-                                v.query = text;
+                            if *text != v.query {
+                                v.query = text.to_string();
                                 v.selected = 0;
                                 v.scroll = true;
                             }
@@ -514,7 +524,7 @@ fn run(mut panel: Panel) -> Result<()> {
                         }
                         let cursor = match hit {
                             Hit::Edit => IDC_IBEAM,
-                            Hit::Action(_) | Hit::Scope | Hit::Row(_) => IDC_HAND,
+                            Hit::Action(_) | Hit::Eye | Hit::Scope | Hit::Row(_) => IDC_HAND,
                             _ => IDC_ARROW,
                         };
                         SetCursor(LoadCursorW(null_mut(), cursor));
@@ -529,6 +539,7 @@ fn run(mut panel: Panel) -> Result<()> {
                                     edit.mouse(x, true)
                                 }
                             }
+                            Hit::Eye => edit.reveal = !edit.reveal,
                             Hit::Scope => {
                                 if let Panel::Picker(v) = &mut panel {
                                     v.toggle()
@@ -554,6 +565,10 @@ fn run(mut panel: Panel) -> Result<()> {
                         }
                         redraw = true;
                     }
+                }
+                WM_KEYUP if m.wParam as u16 == VK_TAB && matches!(panel, Panel::Unlock(_)) => {
+                    edit.peek = false;
+                    redraw = true;
                 }
                 WM_LBUTTONUP | WM_CAPTURECHANGED => {
                     edit.anchor = None;
@@ -616,6 +631,7 @@ mod tests {
         assert_eq!(ui.hit(575., 113.), Hit::Action(Action::Unlock));
         assert_eq!(ui.hit(450., 113.), Hit::Action(Action::Cancel));
         assert_eq!(ui.hit(500., 27.), Hit::Edit);
+        assert_eq!(ui.hit(604., 27.), Hit::Eye);
         assert_eq!(ui.hit(500., 75.), Hit::None);
     }
 }

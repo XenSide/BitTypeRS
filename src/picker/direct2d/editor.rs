@@ -9,6 +9,9 @@ use zeroize::Zeroizing;
 pub(super) struct Editor {
     pub hwnd: HWND,
     password: bool,
+    /// Eye button toggle, and Tab held down: either shows the password as typed.
+    pub reveal: bool,
+    pub peek: bool,
     pub layout: Option<IDWriteTextLayout>,
     pub offset: f32,
     pub anchor: Option<u32>,
@@ -42,6 +45,8 @@ impl Editor {
             Ok(Self {
                 hwnd,
                 password,
+                reveal: false,
+                peek: false,
                 layout: None,
                 offset: 0.,
                 anchor: None,
@@ -57,11 +62,11 @@ impl Editor {
             Zeroizing::new(String::from_utf16_lossy(&buf[..n as usize]))
         }
     }
-    pub fn display(&self) -> String {
-        if self.password {
-            "•".repeat(unsafe { GetWindowTextLengthW(self.hwnd) } as usize)
+    pub fn display(&self) -> Zeroizing<String> {
+        if self.password && !self.reveal && !self.peek {
+            Zeroizing::new("•".repeat(unsafe { GetWindowTextLengthW(self.hwnd) } as usize))
         } else {
-            self.value().to_string()
+            self.value()
         }
     }
     pub fn submit(&mut self) -> bool {

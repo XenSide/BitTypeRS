@@ -22,6 +22,15 @@ fn color(c: u32, a: f32) -> D2D1_COLOR_F {
         a,
     }
 }
+// The point type comes from windows-numerics, which this crate doesn't name directly.
+macro_rules! point {
+    ($x:expr, $y:expr) => {{
+        let mut p = D2D1_ELLIPSE::default().point;
+        p.X = $x;
+        p.Y = $y;
+        p
+    }};
+}
 fn rect(x: f32, y: f32, w: f32, h: f32) -> D2D_RECT_F {
     D2D_RECT_F {
         left: x,
@@ -33,6 +42,7 @@ fn rect(x: f32, y: f32, w: f32, h: f32) -> D2D_RECT_F {
 pub(super) struct Canvas {
     write: IDWriteFactory,
     icons: HashMap<String, ID2D1Bitmap>,
+    eye: ID2D1PathGeometry,
     sheen: ID2D1LinearGradientBrush,
     surface: ID2D1HwndRenderTarget,
     brush: ID2D1SolidColorBrush,
@@ -65,6 +75,21 @@ impl Canvas {
                 },
             )?;
             let brush = surface.CreateSolidColorBrush(&color(INK, 1.), None)?;
+            // Almond outline of the reveal button, centred on (604, 27).
+            let eye = d2d.CreatePathGeometry()?;
+            let sink = eye.Open()?;
+            sink.BeginFigure(point!(594., 27.), D2D1_FIGURE_BEGIN_HOLLOW);
+            for (control, end) in [
+                (point!(604., 17.), point!(614., 27.)),
+                (point!(604., 37.), point!(594., 27.)),
+            ] {
+                sink.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT {
+                    point1: control,
+                    point2: end,
+                });
+            }
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink.Close()?;
             let font = |size| -> Result<IDWriteTextFormat> {
                 let f = write.CreateTextFormat(
                     w!("Segoe UI"),
@@ -101,6 +126,7 @@ impl Canvas {
             Ok(Self {
                 write: write.clone(),
                 icons: HashMap::new(),
+                eye,
                 sheen,
                 dpi,
                 surface,
@@ -203,9 +229,9 @@ impl Canvas {
                 b.Y += 5.;
                 self.surface.DrawLine(a, b, &self.brush, 1.8, None);
             }
-            let area = rect(44., 14., if unlock { 576. } else { 436. }, 30.);
+            let area = rect(44., 14., if unlock { 540. } else { 436. }, 30.);
             let value = edit.display();
-            let data: Vec<_> = value.encode_utf16().collect();
+            let data = zeroize::Zeroizing::new(value.encode_utf16().collect::<Vec<_>>());
             let (a, b, caret) = edit.selection();
             self.large.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
             let layout = self
@@ -261,6 +287,27 @@ impl Canvas {
             self.surface.PopAxisAlignedClip();
             edit.layout = Some(layout);
             Ok(())
+        }
+    }
+    /// Eye while hidden, crossed eye while the password shows, like Bitwarden's toggle.
+    fn eye(&self, shown: bool, hover: bool) {
+        if hover {
+            self.box_at(rect(588., 12., 32., 30.), 7., 0xffffff, 0.06)
+        }
+        let pupil = D2D1_ELLIPSE {
+            point: point!(604., 27.),
+            radiusX: 2.6,
+            radiusY: 2.6,
+        };
+        unsafe {
+            self.brush
+                .SetColor(&color(if shown { INK } else { MUTED }, 1.));
+            self.surface.DrawGeometry(&self.eye, &self.brush, 1.6, None);
+            self.surface.FillEllipse(&pupil, &self.brush);
+            if shown {
+                self.surface
+                    .DrawLine(point!(596., 19.), point!(612., 35.), &self.brush, 1.6, None);
+            }
         }
     }
     fn icon(&mut self, v: &View, i: usize, tile: D2D_RECT_F) -> Result<()> {
@@ -431,6 +478,9 @@ impl Canvas {
             self.box_at(rect(0., y, WIDTH, 1.), 0., 0xffffff, 0.085)
         }
         self.input(edit, matches!(panel, Panel::Unlock(_)), focused)?;
+        if let Panel::Unlock(_) = panel {
+            self.eye(edit.reveal || edit.peek, ui.hover == Hit::Eye)
+        }
         let mut footer = match panel {
             Panel::Picker(v) => {
                 self.rows(v, ui)?;

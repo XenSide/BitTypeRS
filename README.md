@@ -68,7 +68,7 @@ On the first install the script signs you in to the CLI in its own console, incl
 
 If the Bitwarden desktop app is installed, unlocked and has **Unlock with Windows Hello** turned on, BitTypeRS unlocks through it: Windows Hello asks for your fingerprint, face or PIN and the desktop app hands the key over its local IPC, the same way `bw unlock` does without a password. Bitwarden only shares the key after that Windows Hello check, so there is no fully silent hand-off.
 
-Otherwise BitTypeRS shows its own master password prompt and passes the password to `bw unlock --passwordenv` for that one CLI process, then forgets it.
+Otherwise BitTypeRS shows its own master password prompt and passes the password to `bw unlock --passwordenv` for that one CLI process, then forgets it. In the prompt, hold Tab to see the password while the key is down, or click the eye to show or hide it.
 
 KeePassXC registers Ctrl+Shift+K for its own auto-type. Close KeePassXC or change its shortcut, otherwise BitTypeRS refuses to start and says which shortcut is taken.
 
@@ -117,7 +117,7 @@ pwsh -NoProfile -File .\tests\typing.ps1
 pwsh -NoProfile -File .\tests\native-picker.ps1
 ```
 
-`tests\perf.ps1` is the performance regression test. It checks idle CPU and memory, the time from shortcut to picker, CPU per keypress and memory after closing, each against a limit. `cargo test` also checks that the CLI calls of an unlock run in parallel, using a fake CLI from `examples/fake_bw.rs`. The smoke and performance scripts skip themselves while a fullscreen app such as a game has focus. The typing and native picker scripts use a second monitor. The native picker test checks Acrylic, editing, selection and reuse. `tests\typing.ps1` checks that the master password prompt keeps AltGr and dead-key characters such as `@`, `#`, `€` and `é`. It never takes the focus.
+`tests\perf.ps1` is the performance regression test. It checks idle CPU and memory, the time from shortcut to picker, CPU per keypress and memory after closing, each against a limit. `cargo test` also checks that the CLI calls of an unlock run in parallel, using a fake CLI from `examples/fake_bw.rs`. The smoke and performance scripts skip themselves while a fullscreen app such as a game has focus. The typing and native picker scripts use a second monitor. The native picker test checks Acrylic, editing, selection and reuse. `tests\typing.ps1` checks that the master password prompt keeps AltGr and dead-key characters such as `@`, `#`, `€` and `é`, and that holding Tab or clicking the eye shows the password and hides it again. It never takes the focus.
 
 BitTypeRS writes timings, errors and crashes to `%LOCALAPPDATA%\BitTypeRS\bittypers.log`. It never logs passwords, logins or window titles.
 
