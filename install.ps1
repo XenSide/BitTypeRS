@@ -50,7 +50,8 @@ try {
         & $cli login --raw | Out-Null
         & $cli lock | Out-Null
     }
-    Get-Process bittypers -ErrorAction SilentlyContinue | Stop-Process
+    # Stop-Process returns before Windows releases the running exe, so the copy can fail.
+    Get-Process bittypers -ErrorAction SilentlyContinue | Stop-Process -PassThru | Wait-Process -Timeout 10
     Copy-Item .\target\release\bittypers.exe $app -Force
     $shell = New-Object -ComObject WScript.Shell
     $shortcut = $shell.CreateShortcut("$([Environment]::GetFolderPath('Programs'))\BitTypeRS.lnk")
