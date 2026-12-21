@@ -18,7 +18,12 @@ try {
     cargo build --release --locked
     New-Item -ItemType Directory -Force $destination | Out-Null
     $digest = 'B113BFFFA79CE8AD18A30039B2DD80209FDECC47F7CBF6D7DD0127F259C7C4A1'
-    if (!(Test-Path $cli) -or (Get-FileHash $cli).Hash -ne $digest) {
+    # Built by tools\build-shared-unlock-cli.ps1; see "Shared unlock" in the README.
+    $sharedUnlockCli = "$env:LOCALAPPDATA\BitTypeRS\shared-unlock-cli\bw.exe"
+    if (Test-Path $sharedUnlockCli) {
+        Copy-Item $sharedUnlockCli $cli -Force
+        Write-Warning "Using the self-built shared unlock CLI: $(Get-Content (Join-Path (Split-Path $sharedUnlockCli) 'SOURCE.txt'))"
+    } elseif (!(Test-Path $cli) -or (Get-FileHash $cli).Hash -ne $digest) {
         $zip = Join-Path $destination 'bw-oss.zip'
         Invoke-WebRequest 'https://github.com/bitwarden/clients/releases/download/cli-v2026.11.2/bw-oss-windows-2026.11.2.zip' -OutFile $zip
         if ((Get-FileHash $zip).Hash -ne '3df4c909169089a7dae44e7b023ddf6a256720535129e1d105181ac728afcf5e') {
@@ -27,7 +32,7 @@ try {
         Expand-Archive $zip -DestinationPath $destination -Force
         Remove-Item $zip
     }
-    if ((Get-FileHash $cli).Hash -ne $digest -or (Get-AuthenticodeSignature $cli).Status -ne 'Valid') {
+    if (!(Test-Path $sharedUnlockCli) -and ((Get-FileHash $cli).Hash -ne $digest -or (Get-AuthenticodeSignature $cli).Status -ne 'Valid')) {
         throw 'Bitwarden CLI verification failed'
     }
     if ($RootCertificate) {

@@ -70,6 +70,23 @@ If the Bitwarden desktop app is installed, unlocked and has **Unlock with Window
 
 Otherwise BitTypeRS shows its own master password prompt and passes the password to `bw unlock --passwordenv` for that one CLI process, then forgets it. In the prompt, hold Tab to see the password while the key is down, or click the eye to show or hide it.
 
+### Shared unlock (experimental)
+
+Bitwarden is adding shared unlock: unlock the desktop app once and `bw unlock` takes its key with no prompt, and `bw lock` locks the desktop app too. It lives in [bitwarden/clients#25069](https://github.com/bitwarden/clients/pull/25069), which no CLI release includes yet. Until one does, you can build a CLI with it:
+
+```powershell
+pwsh -NoProfile -File .\tools\build-shared-unlock-cli.ps1
+pwsh -NoProfile -File .\install.ps1
+```
+
+The build script applies the reviewed PR diff to CLI 2026.11.2 and starts the desktop proxy without `--client=cli`, because desktop app 2026.11.2 shares unlock only with browser peers and counts such a proxy as one. It packages the result into `%LOCALAPPDATA%\BitTypeRS\shared-unlock-cli\bw.exe`. While that folder exists, install.ps1 installs that `bw.exe` instead of the signed official one. The server must also send the `innovation-sprint-shared-unlock-part-2` feature flag: on Vaultwarden 1.38.0 or later, add it to `EXPERIMENTAL_CLIENT_FEATURE_FLAGS`.
+
+With it, the Auto-Type shortcut unlocks with no prompt while the desktop app is unlocked (BitTypeRS still asks the desktop app only when **Unlock with Windows Hello** is on), and every BitTypeRS lock (shortcut, tray, timeout) locks the desktop app too. Locking the desktop app does not lock BitTypeRS, because each `bw` command runs on its own and none is running when the desktop app locks.
+
+**Go back to the official `bw.exe` once a CLI release includes #25069:** delete `%LOCALAPPDATA%\BitTypeRS\shared-unlock-cli`, bump the CLI version and hashes in install.ps1 and run it again.
+
+The flag makes the desktop app hand its key, with no prompt, to any program running under your Windows account that connects to its IPC pipe. Bitwarden's shared unlock threat model says it offers "no further protection against active attackers running in userspace while the vault is unlocked". Without the flag, the desktop app asks for Windows Hello before it hands the key to the CLI.
+
 ### Change a shortcut
 
 Right-click the BitTypeRS tray icon and choose **Change Auto-Type shortcut** or **Change Lock shortcut**. Both work while the vault is locked. Press a combination with Ctrl, Alt or Win, then press Enter to save. Delete restores the default in the editor. Esc cancels. Windows saves your choices for your account, and the previous shortcut stays active if a replacement fails.
@@ -109,6 +126,7 @@ BitTypeRS starts fetching the requested password or TOTP while Windows restores 
 - Logins marked for master password re-prompt are skipped, because the CLI cannot ask for the re-prompt.
 - Site icons come from your own server's `/icons/<domain>/icon.png` endpoint, the same one the official clients use, and are kept in memory only. Icons load only for rows on screen.
 - BitTypeRS opens no network port.
+- The experimental shared unlock CLI lets any program running under your Windows account take the key from an unlocked desktop app. See [Shared unlock](#shared-unlock-experimental).
 - Typing stops if the target window changes, its title changes, or you hold Esc or any modifier key. Windows blocks simulated input into apps running as administrator unless BitTypeRS also runs elevated.
 - Like KeePassXC, BitTypeRS cannot tell which field has focus or which site a browser tab really shows. Window titles can be faked, so check the target named in the picker footer on machines you share.
 
