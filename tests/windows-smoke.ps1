@@ -118,6 +118,6 @@ try {
  Write-Output 'Passed stays open and refocuses'
 } finally {
  if($form){$form.Close()}
- Get-Process bittypers -ErrorAction SilentlyContinue | Stop-Process
+ Get-Process bittypers -ErrorAction SilentlyContinue | Stop-Process -Force
  Get-Content $out,$err
 }

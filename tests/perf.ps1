@@ -108,7 +108,7 @@ try {
 } finally {
     if ($form) { $form.Close() }
     $null = [Perf]::SetForegroundWindow($fg)
-    Get-Process bittypers -ErrorAction SilentlyContinue | Where-Object { $_.Id -eq $app.Id -or $_.Parent.Id -eq $app.Id } | Stop-Process
+    Get-Process bittypers -ErrorAction SilentlyContinue | Where-Object { $_.Id -eq $app.Id -or $_.Parent.Id -eq $app.Id } | Stop-Process -Force
 }
 if ($failures) { throw "Performance regression: $($failures -join ', ')" }
 Write-Output 'All performance checks passed.'

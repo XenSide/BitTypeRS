@@ -56,7 +56,9 @@ try {
         & $cli lock | Out-Null
     }
     # Stop-Process returns before Windows releases the running exe, so the copy can fail.
-    Get-Process bittypers -ErrorAction SilentlyContinue | Stop-Process -PassThru | Wait-Process -Timeout 10
+    # -Force and WaitForExit, since the process DACL denies the full-access handle that
+    # Stop-Process's owner check and Wait-Process ask for.
+    Get-Process bittypers -ErrorAction SilentlyContinue | Stop-Process -Force -PassThru | ForEach-Object { $null = $_.WaitForExit(10000) }
     Copy-Item .\target\release\bittypers.exe $app -Force
     $shell = New-Object -ComObject WScript.Shell
     $shortcut = $shell.CreateShortcut("$([Environment]::GetFolderPath('Programs'))\BitTypeRS.lnk")
