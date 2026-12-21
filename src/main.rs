@@ -23,6 +23,11 @@ use windows_sys::Win32::UI::{
 };
 
 fn main() {
+    // Every mode runs this exe (tray, picker, unlock prompt), so each closes itself
+    // before it holds a key, a password or a login.
+    if let Err(e) = win::harden(unsafe { windows_sys::Win32::System::Threading::GetCurrentProcess() }) {
+        log::line(&format!("not hardened: {e}"));
+    }
     // Set this before the tray creates its hidden window. Notices share its thread.
     unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     log::catch_panics(|message| report("Unexpected error", message));

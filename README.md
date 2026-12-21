@@ -126,6 +126,7 @@ BitTypeRS starts fetching the requested password or TOTP while Windows restores 
 - Logins marked for master password re-prompt are skipped, because the CLI cannot ask for the re-prompt.
 - Site icons come from your own server's `/icons/<domain>/icon.png` endpoint, the same one the official clients use, and are kept in memory only. Icons load only for rows on screen.
 - BitTypeRS opens no network port.
+- Like the Bitwarden desktop app, BitTypeRS sets a process DACL so other programs running under your Windows account cannot read its memory, start threads in it, copy its handles or change that DACL. They can still see it, wait for it and end it. The tray, picker, unlock prompt and every `bw.exe` it starts are covered, since they hold the session key, the master password or decrypted logins. Programs elevated with SeDebugPrivilege still get in, and so does code injected through thread handles or window hooks. `bw.exe` gets its DACL a few microseconds after it starts.
 - The experimental shared unlock CLI lets any program running under your Windows account take the key from an unlocked desktop app. See [Shared unlock](#shared-unlock-experimental).
 - Typing stops if the target window changes, its title changes, or you hold Esc or any modifier key. Windows blocks simulated input into apps running as administrator unless BitTypeRS also runs elevated.
 - Like KeePassXC, BitTypeRS cannot tell which field has focus or which site a browser tab really shows. Window titles can be faked, so check the target named in the picker footer on machines you share.

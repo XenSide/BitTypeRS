@@ -1,6 +1,6 @@
 use crate::sequence::{Action, DEFAULT};
 use regex::RegexBuilder;
-use std::os::windows::process::CommandExt;
+use std::os::windows::{io::AsRawHandle, process::CommandExt};
 use windows_sys::Win32::{
     Foundation::CloseHandle,
     System::Threading::{CREATE_NO_WINDOW, OpenProcess, PROCESS_TERMINATE, TerminateProcess},
@@ -8,7 +8,7 @@ use windows_sys::Win32::{
 use serde::Deserialize;
 use std::{
     path::PathBuf,
-    process::{Command, Stdio},
+    process::{Child, Command, Output, Stdio},
 };
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -194,6 +194,22 @@ fn account(data: &std::path::Path) -> Option<Account> {
     Some(Account { user, email, server })
 }
 
+/// Starts bw.exe and closes it to other processes like ours (`win::harden`): it holds
+/// the session key and the decrypted vault while it runs.
+// ponytail: std can't pass a security descriptor to CreateProcess, so the DACL lands a
+// few microseconds after start; a process polling for bw.exe could open it in that gap.
+// Spawn through CreateProcessW with lpProcessAttributes if that matters.
+fn start(command: &mut Command) -> std::io::Result<Child> {
+    let child = command.spawn()?;
+    if let Err(e) = crate::win::harden(child.as_raw_handle() as _) {
+        crate::log::line(&format!("bw.exe not hardened: {e}"));
+    }
+    Ok(child)
+}
+fn run(command: &mut Command) -> std::io::Result<Output> {
+    start(command.stdout(Stdio::piped()))?.wait_with_output()
+}
+
 impl Vault {
     fn command(&self) -> Command {
         let mut c = Command::new(self.base.join("bw.exe"));
@@ -212,14 +228,13 @@ impl Vault {
     }
     fn read(&self, args: &[&str]) -> Result<Zeroizing<Vec<u8>>, String> {
         let started = std::time::Instant::now();
-        let out = self
+        let out = run(self
             .command()
             .args(args)
             .creation_flags(CREATE_NO_WINDOW)
             .arg("--nointeraction")
             .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
+            .stderr(Stdio::null()))
             .map_err(|_| "Cannot start bw.exe beside bittypers.exe")?;
         crate::log::line(&format!("bw {} {} in {} ms", args.join(" "), out.status, started.elapsed().as_millis()));
         let data = Zeroizing::new(out.stdout);
@@ -268,15 +283,13 @@ impl Vault {
             // An empty error means the user cancelled; the caller shows nothing.
             let password = crate::unlock::ask(&account.email, &host, &problem)?.ok_or_else(String::new)?;
             let started = std::time::Instant::now();
-            let out = v
+            let out = run(v
                 .command()
                 .args(["unlock", "--raw", "--nointeraction", "--passwordenv", "BITTYPERS_PASSWORD"])
                 .env("BITTYPERS_PASSWORD", password.as_str())
                 .creation_flags(CREATE_NO_WINDOW)
                 .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .output()
+                .stderr(Stdio::piped()))
                 .map_err(|_| "Cannot start bw.exe beside bittypers.exe")?;
             crate::log::line(&format!("bw unlock with password {} in {} ms", out.status, started.elapsed().as_millis()));
             let data = Zeroizing::new(out.stdout);
@@ -327,16 +340,16 @@ impl Vault {
             return None;
         }
         let started = std::time::Instant::now();
-        let mut child = self
-            .command()
-            .args(["unlock", "--raw"])
-            .env_remove("BW_NOINTERACTION")
-            .creation_flags(CREATE_NO_WINDOW)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .ok()?;
+        let mut child = start(
+            self.command()
+                .args(["unlock", "--raw"])
+                .env_remove("BW_NOINTERACTION")
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+        )
+        .ok()?;
         let pid = child.id();
         let mut stderr = child.stderr.take()?;
         let watcher = std::thread::spawn(move || {

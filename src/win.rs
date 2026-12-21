@@ -362,6 +362,30 @@ pub fn center(hwnd: HWND, near: HWND, max_height: f32) {
 }
 
 /// Whether a process with this executable name runs in any session.
+/// Closes a process to other processes of this user, the way the Bitwarden desktop app
+/// guards its own: they may still wait for it, end it and read its name, but not read its
+/// memory, start threads in it or copy its handles. The OWNER RIGHTS entry also takes
+/// away the owner's implicit right to rewrite this DACL. Tools elevated with
+/// SeDebugPrivilege still get in. `process` needs WRITE_DAC.
+pub fn harden(process: windows_sys::Win32::Foundation::HANDLE) -> Result<(), String> {
+    use windows_sys::Win32::{
+        Foundation::LocalFree,
+        Security::{Authorization::*, DACL_SECURITY_INFORMATION, SetKernelObjectSecurity},
+    };
+    // 0x101001 = SYNCHRONIZE | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION.
+    let sddl: Vec<u16> = "D:(A;;0x101001;;;OW)(A;;0x1FFFFF;;;SY)\0".encode_utf16().collect();
+    unsafe {
+        let mut sd = std::ptr::null_mut();
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut sd, std::ptr::null_mut()) == 0 {
+            return Err(format!("security descriptor: {}", std::io::Error::last_os_error()));
+        }
+        let ok = SetKernelObjectSecurity(process, DACL_SECURITY_INFORMATION, sd);
+        let error = std::io::Error::last_os_error();
+        LocalFree(sd);
+        if ok == 0 { Err(format!("process DACL: {error}")) } else { Ok(()) }
+    }
+}
+
 pub fn process_running(name: &str) -> bool {
     use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
     unsafe {
@@ -380,6 +404,32 @@ pub fn process_running(name: &str) -> bool {
         CloseHandle(snapshot);
         found
     }
+}
+
+#[cfg(test)]
+mod harden_tests {
+    use super::*;
+    use std::os::windows::io::AsRawHandle;
+    #[test]
+    fn other_processes_lose_memory_and_dacl_access() {
+        let mut child = std::process::Command::new("ping").args(["-n", "30", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
+        harden(child.as_raw_handle() as _).unwrap();
+        // A fresh OpenProcess goes through the new DACL; `child`'s own handle keeps full access.
+        let opens = |rights| unsafe {
+            let h = OpenProcess(rights, 0, child.id());
+            if !h.is_null() {
+                CloseHandle(h);
+            }
+            !h.is_null()
+        };
+        let denied = [PROCESS_VM_READ, PROCESS_VM_WRITE, PROCESS_CREATE_THREAD, PROCESS_DUP_HANDLE, WRITE_DAC_RIGHT];
+        let allowed = [PROCESS_SYNCHRONIZE | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION];
+        let result = (denied.map(opens), allowed.map(opens));
+        child.kill().unwrap();
+        let _ = child.wait();
+        assert_eq!(result, ([false; 5], [true]));
+    }
+    const WRITE_DAC_RIGHT: u32 = 0x40000;
 }
 
 #[cfg(test)]
