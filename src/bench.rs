@@ -20,7 +20,12 @@ pub fn active() -> bool {
     *MODE.get_or_init(|| {
         matches!(
             std::env::args().nth(1).as_deref(),
-            Some("--bench-secondary" | "--picker-secondary" | "--unlock-secondary")
+            Some(
+                "--bench-secondary"
+                    | "--picker-secondary"
+                    | "--unlock-secondary"
+                    | "--notice-secondary"
+            )
         )
     })
 }
@@ -166,6 +171,23 @@ pub fn presented(hwnd: HWND, seq: u64) {
         eprintln!("focus={} ", unsafe { GetForegroundWindow() == hwnd });
     }
     mark(seq, "flush");
+}
+/// Exercise repeated notices on the same thread as a synthetic tray.
+pub fn notices() -> Result<(), String> {
+    let tray = Tray::new()?;
+    let message = crate::tray::shortcut_conflict();
+    for _ in 0..4 {
+        crate::picker::direct2d::notice("Couldn’t start BitTypeRS", &message)
+            .map_err(|e| e.to_string())?;
+    }
+    // Lock while a fifth notice is up. The panel must close on its own and
+    // the outer loop must still receive the lock.
+    unsafe { PostMessageW(tray.hwnd(), WM_HOTKEY, crate::tray::LOCK as usize, 0) };
+    crate::picker::direct2d::notice("Auto-Type stopped", "Test lock").map_err(|e| e.to_string())?;
+    if tray.wait() != Event::Lock {
+        return Err("Notice interrupted the tray loop".into());
+    }
+    Ok(())
 }
 pub fn run() -> Result<(), String> {
     let _ = work();

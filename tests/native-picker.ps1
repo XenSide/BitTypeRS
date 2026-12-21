@@ -1,5 +1,5 @@
 # Windows 11 integration test. Needs a secondary display and transparency enabled.
-# Messages go only to a synthetic picker child. No vault, global hotkey or SendKeys.
+# Messages go only to synthetic test windows. No vault, global hotkey or SendKeys.
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type @"
@@ -17,6 +17,7 @@ public static class NativePickerTest {
  [DllImport("user32.dll")] public static extern IntPtr GetDC(IntPtr h);
  [DllImport("user32.dll")] public static extern int ReleaseDC(IntPtr h,IntPtr dc);
  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+ [DllImport("user32.dll")] public static extern IntPtr GetDlgItem(IntPtr h,int id);
  [DllImport("user32.dll")] public static extern bool UpdateWindow(IntPtr h);
  [DllImport("user32.dll")] static extern int FillRect(IntPtr dc,ref Rect rect,IntPtr brush);
  [DllImport("gdi32.dll")] static extern IntPtr CreateSolidBrush(int color);
@@ -134,6 +135,30 @@ try {
     $child.StandardInput.Close()
     if(!$child.WaitForExit(2000)){throw 'Picker survived a closed pipe'}
     Write-Output 'Passed search correction, resizing, Enter, reopen, Down, refresh, TOTP click, double-click and hidden exit.'
+
+    $start.Arguments='--notice-secondary'
+    $child=[Diagnostics.Process]::Start($start)
+    foreach($dismiss in 'Escape','Enter','Click','Close'){
+        $line=$child.StandardError.ReadLineAsync().WaitAsync([TimeSpan]::FromSeconds(5)).GetAwaiter().GetResult()
+        if($line -notmatch '^0 flush '){throw "Missing notice frame ($line)"}
+        $child.Refresh()
+        $window=$child.MainWindowHandle
+        $r=Get-TestRect $window
+        if([NativePickerTest]::GetDlgItem($window,1) -ne [IntPtr]::Zero){throw 'Notice has an input field'}
+        $scale=[NativePickerTest]::GetDpiForWindow($window)/96.0
+        if(($r.bottom-$r.top)/$scale -lt 160){throw 'Shortcut warning did not wrap'}
+        switch($dismiss){
+            Escape {Send-TestMessage 0x100 27}
+            Enter {Send-TestMessage 0x100 13}
+            Click {
+                $point=(($r.bottom-$r.top-[int](25*$scale)) -shl 16) -bor [int](570*$scale)
+                Send-TestMessage 0x201 1 $point
+            }
+            Close {Send-TestMessage 0x10 0}
+        }
+    }
+    if(!$child.WaitForExit(3000) -or $child.ExitCode -ne 0){throw 'Notice dismissal broke the tray loop'}
+    Write-Output 'Passed repeated shortcut notices, Escape, Enter, Dismiss click, window close and tray lock.'
 } finally {
     if($child -and !$child.HasExited){$child.Kill()}
     if($bg -ne [IntPtr]::Zero){$null=[NativePickerTest]::DestroyWindow($bg)}

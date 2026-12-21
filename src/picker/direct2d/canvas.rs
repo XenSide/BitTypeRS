@@ -14,6 +14,64 @@ use windows::{
 const INK: u32 = 0xeeeef0;
 const MUTED: u32 = 0xc0c0c6;
 const DIM: u32 = 0xa2a2ab;
+const WARNING: u32 = 0xffb18a;
+
+fn font(write: &IDWriteFactory, size: f32) -> Result<IDWriteTextFormat> {
+    unsafe {
+        write.CreateTextFormat(
+            w!("Segoe UI"),
+            None,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            size,
+            w!("en-us"),
+        )
+    }
+}
+
+/// Keep the measured layout for painting so wrapping and window height agree
+/// even with explicit line breaks, fallback fonts or a change of monitor.
+pub(super) struct Notice {
+    pub window: usize,
+    title: &'static str,
+    text: IDWriteTextLayout,
+    full: f32,
+    offset: f32,
+}
+impl Notice {
+    const LEFT: f32 = 46.;
+    const WIDTH: f32 = WIDTH - Self::LEFT - 24.;
+    const MAX: f32 = ROW * MAX_ROWS as f32;
+
+    pub fn new(title: &'static str, message: &str) -> Result<Self> {
+        unsafe {
+            let write: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+            let font = font(&write, 14.)?;
+            let text = write.CreateTextLayout(
+                &message.encode_utf16().collect::<Vec<_>>(),
+                &font,
+                Self::WIDTH,
+                65536.,
+            )?;
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            text.GetMetrics(&mut metrics)?;
+            Ok(Self {
+                window: GetForegroundWindow() as usize,
+                title,
+                text,
+                full: metrics.height.ceil(),
+                offset: 0.,
+            })
+        }
+    }
+    pub fn height(&self) -> f32 {
+        HEADER + self.full.min(Self::MAX) + 18. + FOOTER
+    }
+    pub fn scroll(&mut self, direction: f32) {
+        self.offset = (self.offset + direction * ROW).clamp(0., (self.full - Self::MAX).max(0.));
+    }
+}
 fn color(c: u32, a: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F {
         r: ((c >> 16) & 255) as f32 / 255.,
@@ -90,16 +148,8 @@ impl Canvas {
             }
             sink.EndFigure(D2D1_FIGURE_END_CLOSED);
             sink.Close()?;
-            let font = |size| -> Result<IDWriteTextFormat> {
-                let f = write.CreateTextFormat(
-                    w!("Segoe UI"),
-                    None,
-                    DWRITE_FONT_WEIGHT_NORMAL,
-                    DWRITE_FONT_STYLE_NORMAL,
-                    DWRITE_FONT_STRETCH_NORMAL,
-                    size,
-                    w!("en-us"),
-                )?;
+            let single_line = |size| -> Result<IDWriteTextFormat> {
+                let f = font(&write, size)?;
                 f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
                 f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
                 Ok(f)
@@ -131,9 +181,9 @@ impl Canvas {
                 dpi,
                 surface,
                 brush,
-                small: font(12.5)?,
-                normal: font(14.)?,
-                large: font(18.)?,
+                small: single_line(12.5)?,
+                normal: single_line(14.)?,
+                large: single_line(18.)?,
                 size,
             })
         }
@@ -466,22 +516,67 @@ impl Canvas {
         }
         Ok(())
     }
+    fn notice(&self, n: &Notice) -> Result<()> {
+        let left = Notice::LEFT;
+        let visible = n.full.min(Notice::MAX);
+        unsafe {
+            self.brush.SetColor(&color(WARNING, 1.));
+            let ring = D2D1_ELLIPSE {
+                point: point!(25., 30.),
+                radiusX: 9.,
+                radiusY: 9.,
+            };
+            self.surface.DrawEllipse(&ring, &self.brush, 1.6, None);
+            self.box_at(rect(24., 24.5, 2., 7.), 1., WARNING, 1.);
+            self.box_at(rect(23.8, 33., 2.4, 2.4), 1.2, WARNING, 1.);
+            self.text(
+                n.title,
+                rect(left, 15., Notice::WIDTH, 30.),
+                &self.large,
+                INK,
+                false,
+            )?;
+            self.surface.PushAxisAlignedClip(
+                &rect(left, HEADER - 6., Notice::WIDTH, visible),
+                D2D1_ANTIALIAS_MODE_ALIASED,
+            );
+            self.brush.SetColor(&color(MUTED, 1.));
+            self.surface.DrawTextLayout(
+                point!(left, HEADER - 6. - n.offset),
+                &n.text,
+                &self.brush,
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+            );
+            self.surface.PopAxisAlignedClip();
+        }
+        if n.full > visible {
+            let thumb = (visible * visible / n.full).max(14.);
+            let y = HEADER - 6. + (visible - thumb) * n.offset / (n.full - visible);
+            self.box_at(rect(634., y, 3., thumb), 1.5, 0xffffff, 0.21);
+        }
+        Ok(())
+    }
     fn content(
         &mut self,
         panel: &Panel,
         ui: &Layout,
-        edit: &mut Editor,
+        edit: Option<&mut Editor>,
         focused: bool,
     ) -> Result<()> {
         let h = ui.height;
-        for y in [HEADER, h - FOOTER] {
-            self.box_at(rect(0., y, WIDTH, 1.), 0., 0xffffff, 0.085)
-        }
-        self.input(edit, matches!(panel, Panel::Unlock(_)), focused)?;
-        if let Panel::Unlock(_) = panel {
-            self.eye(edit.reveal || edit.peek, ui.hover == Hit::Eye)
+        self.box_at(rect(0., h - FOOTER, WIDTH, 1.), 0., 0xffffff, 0.085);
+        if let Some(edit) = edit {
+            self.box_at(rect(0., HEADER, WIDTH, 1.), 0., 0xffffff, 0.085);
+            self.input(edit, matches!(panel, Panel::Unlock(_)), focused)?;
+            if let Panel::Unlock(_) = panel {
+                self.eye(edit.reveal || edit.peek, ui.hover == Hit::Eye)
+            }
         }
         let mut footer = match panel {
+            Panel::Notice(n) => {
+                self.notice(n)?;
+                "BitTypeRS".into()
+            }
             Panel::Picker(v) => {
                 self.rows(v, ui)?;
                 format!("Types into {}", v.aim.exe)
@@ -490,7 +585,7 @@ impl Canvas {
                 let (message, tone) = if ask.problem.is_empty() {
                     (format!("Unlock BitTypeRS for {}", ask.email), MUTED)
                 } else {
-                    (ask.problem.clone(), 0xffb18a)
+                    (ask.problem.clone(), WARNING)
                 };
                 self.text(
                     &message,
@@ -573,7 +668,7 @@ impl Canvas {
         &mut self,
         panel: &Panel,
         ui: &Layout,
-        edit: &mut Editor,
+        edit: Option<&mut Editor>,
         focused: bool,
         glass: bool,
     ) -> Result<()> {
@@ -610,6 +705,18 @@ fn tile_pixels(img: &image::RgbaImage) -> Vec<u8> {
     }
     out
 }
+#[test]
+fn long_notices_scroll_within_the_visible_area() {
+    let mut n = Notice::new("Error", &"Long message\n".repeat(50)).unwrap();
+    assert!(n.height() <= height(MAX_ROWS));
+    n.scroll(1.);
+    assert_eq!(n.offset, ROW);
+    n.scroll(100.);
+    assert_eq!(n.offset, n.full - Notice::MAX);
+    n.scroll(-100.);
+    assert_eq!(n.offset, 0.);
+}
+
 #[test]
 fn rounded_tiles_use_premultiplied_bgra() {
     let img = image::RgbaImage::from_pixel(32, 32, image::Rgba([255, 0, 0, 255]));

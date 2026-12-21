@@ -16,19 +16,25 @@ use std::{
 };
 use tray::Event;
 use vault::{Entry, Vault};
-use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
+use windows_sys::Win32::UI::{
+    HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
+    WindowsAndMessaging::PostMessageW,
+};
 
 fn main() {
-    log::catch_panics(report);
+    // Set this before the tray creates its hidden window. Notices share its thread.
+    unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    log::catch_panics(|message| report("Unexpected error", message));
     let result = match std::env::args().nth(1).as_deref() {
         Some("--bench-secondary") => bench::run(),
+        Some("--notice-secondary") => bench::notices(),
         Some("--picker" | "--picker-secondary") => picker::child(),
         Some("--unlock" | "--unlock-secondary") => unlock::child(),
         _ => run(),
     };
     if let Err(message) = result {
         log::line(&format!("exit: {message}"));
-        report(&message);
+        report("Couldn’t start BitTypeRS", &message);
         std::process::exit(1)
     }
 }
@@ -65,13 +71,18 @@ fn run() -> Result<(), String> {
                 let quit = serve(&tray, &vault, pending.take());
                 vault.lock();
                 log::line("locked");
-                if quit? {
-                    return Ok(());
+                match quit {
+                    Ok(true) => return Ok(()),
+                    Ok(false) => {}
+                    Err(e) => {
+                        tray.set_locked(true);
+                        report("Couldn’t load logins", &e);
+                    }
                 }
             }
             Err(e) => {
                 log::line(&format!("unlock failed after {} ms: {e}", started.elapsed().as_millis()));
-                report(&e)
+                report("Couldn’t unlock the vault", &e)
             }
         }
     }
@@ -121,10 +132,8 @@ fn serve(tray: &tray::Tray, vault: &Vault, mut next: Option<win::Target>) -> Res
                 while let Ok(list) = refreshed.try_recv() {
                     match list {
                         Ok(list) => entries = Arc::new(list),
-                        Err(e) if loading => {
-                            report(&e);
-                            return Ok(false);
-                        }
+                        // Close the loading screen and lock before showing the error.
+                        Err(e) if loading => return Err(e),
                         Err(e) => log::line(&format!("refresh failed: {e}")),
                     }
                     loading = false;
@@ -148,7 +157,7 @@ fn serve(tray: &tray::Tray, vault: &Vault, mut next: Option<win::Target>) -> Res
                     match picker::Picker::open(&entries, loading, vault.icon_base(), &aim, tray.hwnd()) {
                         Ok(p) => picker = Some(p),
                         Err(e) => {
-                            report(&e);
+                            report("Couldn’t open the picker", &e);
                             continue;
                         }
                     }
@@ -192,7 +201,7 @@ fn serve(tray: &tray::Tray, vault: &Vault, mut next: Option<win::Target>) -> Res
                         recent.insert(target.exe.to_lowercase(), (entry.id.clone(), then));
                         tray.reset();
                     }
-                    Err(e) => report(&e),
+                    Err(e) => report("Auto-Type stopped", &e),
                 }
             }
             Event::ReleasePicker => {
@@ -224,22 +233,16 @@ fn in_parallel<T: Send>(
     })
 }
 
-fn report(message: &str) {
+fn report(title: &'static str, message: &str) {
     if message.is_empty() {
         return;
     }
     eprintln!("{message}");
-    if !bench::active() && !std::env::args().any(|a| a == "--demo" || a == "--picker" || a == "--unlock") {
-        let text: Vec<u16> = message.encode_utf16().chain([0]).collect();
-        unsafe {
-            windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW(
-                std::ptr::null_mut(),
-                text.as_ptr(),
-                windows_sys::core::w!("BitTypeRS"),
-                // MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST: a hidden dialog blocks the shortcut.
-                0x30 | 0x1_0000 | 0x4_0000,
-            );
-        }
+    if !bench::active()
+        && !std::env::args().any(|a| matches!(a.as_str(), "--demo" | "--picker" | "--unlock"))
+        && let Err(e) = picker::direct2d::notice(title, message)
+    {
+        log::line(&format!("Could not display {title}: {e}"));
     }
 }
 

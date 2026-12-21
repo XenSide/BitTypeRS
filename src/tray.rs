@@ -9,7 +9,7 @@ use windows_sys::{core::w,Win32::{
 }};
 
 const PICK:i32=1;
-const LOCK:i32=2;
+pub const LOCK:i32=2;
 const NOTIFY:u32=WM_APP+17;
 pub const PICKED:u32=WM_APP+18;
 pub const REFRESHED:u32=WM_APP+19;
@@ -42,6 +42,9 @@ impl Policy{
     }
 }
 pub const SHORTCUT:&str="Ctrl+Shift+K";
+pub fn shortcut_conflict()->String{
+    format!("Another app is using {SHORTCUT}. If you use KeePassXC, change its Auto-Type shortcut or close it. Then start BitTypeRS again.")
+}
 
 /// Pending events are bits so one never hides another; wait() returns the most urgent.
 #[derive(Clone,Copy,PartialEq,Eq)]
@@ -60,6 +63,10 @@ thread_local! {
 
 /// Which picker process sent the last Picked event.
 pub fn picked_pid()->u32{PICKED_PID.get()}
+/// The notice pumps messages on the tray thread. Leave these events for wait().
+pub fn interrupt_notice()->bool{
+    EVENTS.get() & (Event::Open as u8 | Event::Lock as u8 | Event::Quit as u8) != 0
+}
 fn signal(event:Event){EVENTS.set(EVENTS.get()|event as u8)}
 fn wide(s:&str)->Vec<u16>{s.encode_utf16().chain([0]).collect()}
 fn data(hwnd:HWND)->NOTIFYICONDATAW{
@@ -120,6 +127,11 @@ unsafe extern "system" fn procedure(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRES
             n if n!=0 && n==RESTART.get()=>{Shell_NotifyIconW(NIM_ADD,&data(hwnd));}
             _=>return DefWindowProcW(hwnd,msg,wp,lp)
         }
+        // A synchronous broadcast can run inside GetMessage without returning
+        // a queued message. Wake the tray or notice loop to handle lock/quit.
+        if matches!(msg,WM_POWERBROADCAST|WM_WTSSESSION_CHANGE|WM_ENDSESSION) && interrupt_notice(){
+            PostMessageW(hwnd,WM_NULL,0,0);
+        }
     }
     0
 }
@@ -135,8 +147,8 @@ impl Tray {
             let tray=Self(hwnd);
             if crate::bench::active(){return Ok(tray)}
             let hotkey=|id,mods,key:u8|RegisterHotKey(hwnd,id,mods|MOD_CONTROL|MOD_SHIFT|MOD_NOREPEAT,key.into())!=0;
-            if !hotkey(LOCK,MOD_ALT,b'L'){return Err("Ctrl+Alt+Shift+L is taken. BitTypeRS may already be running.".into())}
-            if !hotkey(PICK,0,b'K'){return Err(format!("{SHORTCUT} is taken by another app (KeePassXC uses it for its own Auto-Type). Close it and start BitTypeRS again."))}
+            if !hotkey(LOCK,MOD_ALT,b'L'){return Err("Ctrl+Alt+Shift+L is already in use. Check the notification area to see if BitTypeRS is already running.".into())}
+            if !hotkey(PICK,0,b'K'){return Err(shortcut_conflict())}
             let bytes=include_bytes!("../assets/key.png");
             let icon=CreateIconFromResourceEx(bytes.as_ptr(),bytes.len() as u32,1,0x30000,32,32,0);
             ICON.set(icon);

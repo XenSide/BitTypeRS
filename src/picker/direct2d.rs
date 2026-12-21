@@ -1,9 +1,9 @@
-//! Both popups use the same event-driven Win32 window and software surface.
+//! All panels use the same event-driven Win32 window and software surface.
 mod canvas;
 mod editor;
 use super::{FOOTER, HEADER, Incoming, MAX_ROWS, ROW, SECTION, View, WIDTH, bench, height, win};
 use crate::unlock::Ask;
-use canvas::{Canvas, pixels};
+use canvas::{Canvas, Notice, pixels};
 use editor::Editor;
 use std::ptr::{null, null_mut};
 use windows::core::{Error, Result, w};
@@ -20,6 +20,7 @@ use windows_sys::Win32::{
 enum Panel {
     Picker(Box<View>),
     Unlock(Ask),
+    Notice(Notice),
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Action {
@@ -70,6 +71,10 @@ impl Layout {
     fn update(&mut self, panel: &mut Panel) {
         self.buttons.clear();
         match panel {
+            Panel::Notice(n) => {
+                self.height = n.height();
+                self.button("Dismiss", "Esc", 116., Action::Cancel);
+            }
             Panel::Unlock(_) => {
                 self.height = HEADER + SECTION + FOOTER;
                 self.button("Unlock", "Enter", 112., Action::Unlock);
@@ -97,9 +102,9 @@ impl Layout {
             }
         }
     }
-    fn hit(&self, x: f32, y: f32) -> Hit {
-        let unlock = self.height == HEADER + SECTION + FOOTER;
-        if y < HEADER {
+    fn hit(&self, panel: &Panel, x: f32, y: f32) -> Hit {
+        if y < HEADER && !matches!(panel, Panel::Notice(_)) {
+            let unlock = matches!(panel, Panel::Unlock(_));
             if !unlock && (485. ..630.).contains(&x) && (12. ..46.).contains(&y) {
                 return Hit::Scope;
             }
@@ -117,7 +122,7 @@ impl Layout {
                     }
                 }
             }
-            if !unlock && x < self.buttons.last().map_or(180., |b| b.x) {
+            if matches!(panel, Panel::Picker(_)) && x < self.buttons.last().map_or(180., |b| b.x) {
                 return Hit::Target;
             }
         } else if y >= HEADER + SECTION && (8. ..632.).contains(&x) {
@@ -135,13 +140,16 @@ fn control_down() -> bool {
 }
 
 const STYLE_CHANGED: u32 = WM_APP + 51;
+const DISMISS: u32 = WM_APP + 52;
 const MOUSE_LEAVE: u32 = 0x2a3;
 unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> isize {
     unsafe {
         match msg {
             WM_ERASEBKGND => 1,
-            WM_DESTROY => {
-                PostQuitMessage(0);
+            // End only this panel's loop. Posting WM_QUIT here would also kill
+            // the tray when a notice closes (including via Alt+F4).
+            WM_CLOSE => {
+                PostMessageW(hwnd, DISMISS, 0, 0);
                 0
             }
             WM_SETFOCUS => {
@@ -201,7 +209,6 @@ fn style(hwnd: HWND) -> bool {
 }
 fn create() -> Result<Window> {
     unsafe {
-        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let class = WNDCLASSW {
             style: CS_DBLCLKS,
             lpfnWndProc: Some(procedure),
@@ -210,7 +217,7 @@ fn create() -> Result<Window> {
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),
             ..Default::default()
         };
-        if RegisterClassW(&class) == 0 {
+        if RegisterClassW(&class) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
             return Err(Error::from_thread());
         }
         let mut flags = WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
@@ -248,6 +255,7 @@ fn center(hwnd: HWND, panel: &Panel) {
     let (near, h) = match panel {
         Panel::Picker(v) => (v.aim.window, height(MAX_ROWS)),
         Panel::Unlock(ask) => (ask.window, HEADER + SECTION + FOOTER),
+        Panel::Notice(n) => (n.window, n.height()),
     };
     win::center(hwnd, near as HWND, h)
 }
@@ -257,13 +265,20 @@ pub(super) fn picker(v: View) -> Result<()> {
 pub(crate) fn unlock(ask: Ask) -> Result<()> {
     run(Panel::Unlock(ask))
 }
+pub(crate) fn notice(title: &'static str, message: &str) -> Result<()> {
+    run(Panel::Notice(Notice::new(title, message)?))
+}
 fn run(mut panel: Panel) -> Result<()> {
     unsafe {
         let started = std::time::Instant::now();
         let window = create()?;
         let hwnd = window.0;
         let mut glass = style(hwnd);
-        let mut edit = Editor::new(hwnd, matches!(panel, Panel::Unlock(_)))?;
+        let mut editor = match panel {
+            Panel::Notice(_) => None,
+            _ => Some(Editor::new(hwnd, matches!(panel, Panel::Unlock(_)))?),
+        };
+        let focus = editor.as_ref().map_or(hwnd, |edit| edit.hwnd);
         if let Panel::Picker(v) = &mut panel {
             v.hwnd = hwnd;
             v.inbox.lock().unwrap().hwnd = hwnd as usize;
@@ -279,7 +294,10 @@ fn run(mut panel: Panel) -> Result<()> {
             && matches!(panel, Panel::Picker(_))
             && std::env::var_os("BITTYPERS_BENCH_MANUAL").is_none();
         loop {
-            if let Panel::Picker(v) = &mut panel {
+            if matches!(panel, Panel::Notice(_)) && crate::tray::interrupt_notice() {
+                break;
+            }
+            if let (Panel::Picker(v), Some(edit)) = (&mut panel, &mut editor) {
                 match v.receive() {
                     Err(()) => break,
                     Ok(Incoming::Retarget) => {
@@ -337,29 +355,32 @@ fn run(mut panel: Panel) -> Result<()> {
                 }
                 let focused = GetForegroundWindow() == hwnd;
                 // The Tab release goes to another window after a click or Alt+Tab away.
-                if !focused && !bench::active() {
+                if !focused
+                    && !bench::active()
+                    && let Some(edit) = &mut editor
+                {
                     edit.peek = false
                 }
-                let paint =
-                    |c: &mut Canvas, edit: &mut Editor| c.paint(&panel, &ui, edit, focused, glass);
-                if let Err(e) = paint(canvas.as_mut().unwrap(), &mut edit) {
+                let mut paint =
+                    |c: &mut Canvas| c.paint(&panel, &ui, editor.as_mut(), focused, glass);
+                if let Err(e) = paint(canvas.as_mut().unwrap()) {
                     if e.code().0 != D2DERR_RECREATE_TARGET {
                         return Err(e);
                     }
                     let mut fresh = Canvas::new(hwnd, dpi, size)?;
-                    paint(&mut fresh, &mut edit)?;
+                    paint(&mut fresh)?;
                     canvas = Some(fresh);
                 }
                 if opening {
                     ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                     if !bench::active() || bench::focus() {
                         SetForegroundWindow(hwnd);
-                        SetFocus(edit.hwnd);
+                        SetFocus(focus);
                     }
                     if bench::active() {
                         let seq = match &panel {
                             Panel::Picker(v) => v.aim.seq,
-                            Panel::Unlock(_) => 0,
+                            Panel::Unlock(_) | Panel::Notice(_) => 0,
                         };
                         bench::presented(hwnd, seq);
                         if automatic && seq != 0 {
@@ -381,13 +402,20 @@ fn run(mut panel: Panel) -> Result<()> {
                 redraw = false;
             }
             let mut m = MSG::default();
-            if GetMessageW(&mut m, null_mut(), 0, 0) <= 0 {
+            let status = GetMessageW(&mut m, null_mut(), 0, 0);
+            if status <= 0 {
+                if status == 0 && matches!(panel, Panel::Notice(_)) {
+                    PostQuitMessage(m.wParam as i32);
+                }
                 break;
             }
-            if m.hwnd != hwnd && m.hwnd != edit.hwnd {
+            if m.hwnd != hwnd && m.hwnd != focus {
                 TranslateMessage(&m);
                 DispatchMessageW(&m);
                 continue;
+            }
+            if m.message == DISMISS {
+                break;
             }
             if m.hwnd == hwnd && m.message == WM_PAINT {
                 ValidateRect(hwnd, null());
@@ -399,7 +427,7 @@ fn run(mut panel: Panel) -> Result<()> {
                 redraw = true;
                 continue;
             }
-            if let Panel::Picker(v) = &mut panel {
+            if let (Panel::Picker(v), Some(edit)) = (&mut panel, &mut editor) {
                 if v.parked {
                     if !(WM_KEYFIRST..=WM_KEYLAST).contains(&m.message) {
                         DispatchMessageW(&m);
@@ -456,6 +484,18 @@ fn run(mut panel: Panel) -> Result<()> {
                     } else {
                         0
                     };
+                    let Some(edit) = &mut editor else {
+                        if let Panel::Notice(n) = &mut panel {
+                            match key {
+                                VK_ESCAPE | VK_RETURN => break,
+                                VK_UP | VK_PRIOR => n.scroll(-1.),
+                                VK_DOWN | VK_NEXT => n.scroll(1.),
+                                _ => continue,
+                            }
+                            redraw = true;
+                        }
+                        continue;
+                    };
                     let ctrl = control_down();
                     let mut editing = false;
                     match (&mut panel, key) {
@@ -505,9 +545,11 @@ fn run(mut panel: Panel) -> Result<()> {
                     let scale = 96. / GetDpiForWindow(hwnd) as f32;
                     let x = m.lParam as i16 as f32 * scale;
                     let y = (m.lParam >> 16) as i16 as f32 * scale;
-                    let hit = ui.hit(x, y);
+                    let hit = ui.hit(&panel, x, y);
                     if m.message == WM_MOUSEMOVE {
-                        if edit.anchor.is_some() {
+                        if let Some(edit) = &mut editor
+                            && edit.anchor.is_some()
+                        {
                             edit.mouse(x, false);
                             redraw = true;
                         }
@@ -529,8 +571,8 @@ fn run(mut panel: Panel) -> Result<()> {
                         };
                         SetCursor(LoadCursorW(null_mut(), cursor));
                     } else {
-                        match hit {
-                            Hit::Edit => {
+                        match (hit, &mut editor) {
+                            (Hit::Edit, Some(edit)) => {
                                 SetFocus(edit.hwnd);
                                 if m.message == WM_LBUTTONDBLCLK {
                                     edit.select(0, -1)
@@ -539,13 +581,13 @@ fn run(mut panel: Panel) -> Result<()> {
                                     edit.mouse(x, true)
                                 }
                             }
-                            Hit::Eye => edit.reveal = !edit.reveal,
-                            Hit::Scope => {
+                            (Hit::Eye, Some(edit)) => edit.reveal = !edit.reveal,
+                            (Hit::Scope, _) => {
                                 if let Panel::Picker(v) = &mut panel {
                                     v.toggle()
                                 }
                             }
-                            Hit::Row(row) => {
+                            (Hit::Row(row), _) => {
                                 if let Panel::Picker(v) = &mut panel {
                                     v.selected = row;
                                     if m.message == WM_LBUTTONDBLCLK {
@@ -553,7 +595,7 @@ fn run(mut panel: Panel) -> Result<()> {
                                     }
                                 }
                             }
-                            Hit::Action(a) => action = Some(a),
+                            (Hit::Action(a), _) => action = Some(a),
                             _ => {
                                 SendMessageW(
                                     hwnd,
@@ -566,12 +608,16 @@ fn run(mut panel: Panel) -> Result<()> {
                         redraw = true;
                     }
                 }
-                WM_KEYUP if m.wParam as u16 == VK_TAB && matches!(panel, Panel::Unlock(_)) => {
-                    edit.peek = false;
-                    redraw = true;
+                WM_KEYUP if m.wParam as u16 == VK_TAB => {
+                    if let (Panel::Unlock(_), Some(edit)) = (&panel, &mut editor) {
+                        edit.peek = false;
+                        redraw = true;
+                    }
                 }
                 WM_LBUTTONUP | WM_CAPTURECHANGED => {
-                    edit.anchor = None;
+                    if let Some(edit) = &mut editor {
+                        edit.anchor = None;
+                    }
                     if GetCapture() == hwnd {
                         ReleaseCapture();
                     }
@@ -581,8 +627,12 @@ fn run(mut panel: Panel) -> Result<()> {
                     redraw = true
                 }
                 WM_MOUSEWHEEL => {
+                    let delta = if (m.wParam >> 16) as i16 > 0 { -1 } else { 1 };
+                    if let Panel::Notice(n) = &mut panel {
+                        n.scroll(delta as f32);
+                        redraw = true;
+                    }
                     if let Panel::Picker(v) = &mut panel {
-                        let delta = if (m.wParam >> 16) as i16 > 0 { -1 } else { 1 };
                         v.selected = v.selected.saturating_add_signed(delta);
                         v.scroll = true;
                         redraw = true;
@@ -594,9 +644,11 @@ fn run(mut panel: Panel) -> Result<()> {
                 TranslateMessage(&m);
                 DispatchMessageW(&m);
             }
-            if let Some(a) = action {
+            if action == Some(Action::Cancel) {
+                break;
+            }
+            if let (Some(a), Some(edit)) = (action, &mut editor) {
                 match (&mut panel, a) {
-                    (_, Action::Cancel) => break,
                     (Panel::Unlock(_), Action::Unlock) if edit.submit() => break,
                     (Panel::Picker(v), Action::Default | Action::Field(_)) => {
                         if let Some(&i) = ui.list.get(v.selected) {
@@ -620,18 +672,36 @@ fn run(mut panel: Panel) -> Result<()> {
 mod tests {
     use super::*;
     #[test]
+    fn notice_has_only_a_dismiss_button_and_wraps_to_fit() {
+        let short = Notice::new("Startup", "One line").unwrap();
+        let warning = Notice::new("Startup", &crate::tray::shortcut_conflict()).unwrap();
+        assert!(warning.height() > short.height());
+        let mut panel = Panel::Notice(warning);
+        let mut ui = Layout::default();
+        ui.update(&mut panel);
+        assert_eq!(ui.hit(&panel, 100., 27.), Hit::None);
+        assert_eq!(ui.hit(&panel, 604., 27.), Hit::None);
+        assert_eq!(ui.hit(&panel, 25., ui.height - 25.), Hit::None);
+        assert_eq!(
+            ui.hit(&panel, 570., ui.height - 25.),
+            Hit::Action(Action::Cancel)
+        );
+    }
+
+    #[test]
     fn prompt_buttons_use_their_painted_bounds() {
         let mut ui = Layout::default();
-        ui.update(&mut Panel::Unlock(Ask {
+        let mut panel = Panel::Unlock(Ask {
             email: String::new(),
             server: String::new(),
             problem: String::new(),
             window: 0,
-        }));
-        assert_eq!(ui.hit(575., 113.), Hit::Action(Action::Unlock));
-        assert_eq!(ui.hit(450., 113.), Hit::Action(Action::Cancel));
-        assert_eq!(ui.hit(500., 27.), Hit::Edit);
-        assert_eq!(ui.hit(604., 27.), Hit::Eye);
-        assert_eq!(ui.hit(500., 75.), Hit::None);
+        });
+        ui.update(&mut panel);
+        assert_eq!(ui.hit(&panel, 575., 113.), Hit::Action(Action::Unlock));
+        assert_eq!(ui.hit(&panel, 450., 113.), Hit::Action(Action::Cancel));
+        assert_eq!(ui.hit(&panel, 500., 27.), Hit::Edit);
+        assert_eq!(ui.hit(&panel, 604., 27.), Hit::Eye);
+        assert_eq!(ui.hit(&panel, 500., 75.), Hit::None);
     }
 }

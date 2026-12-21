@@ -1,6 +1,10 @@
 # Windows renderer
 
-The picker and unlock prompt share a Win32 popup and a Direct2D software render target with premultiplied BGRA pixels. DirectWrite paints the text and maps mouse positions to characters. A native single-line edit control handles selection, undo, keyboard layout and clipboard shortcuts. In the unlock prompt, the control uses password mode. The renderer uses only its length for the masked text. Submission reads the value into zeroizing buffers for the existing pipe to the parent.
+The picker, unlock prompt and error notices share a Win32 popup and a Direct2D software render target with premultiplied BGRA pixels. DirectWrite paints the text and maps mouse positions to characters. A native single-line edit control handles selection, undo, keyboard layout and clipboard shortcuts. In the unlock prompt, the control uses password mode. The renderer uses only its length for the masked text. Submission reads the value into zeroizing buffers for the existing pipe to the parent.
+
+Error notices use a read-only panel that also works before the tray starts. Press Esc or Enter, or click Dismiss. Long messages wrap and scroll with the mouse wheel or arrow keys. While the tray is running, a new Auto-Type request, lock or quit closes the notice and returns control to the tray.
+
+![BitTypeRS showing a shortcut conflict on the test display](notice.png)
 
 The picker fetches site icons asynchronously for visible rows and caches decoded pixels separately from the Direct2D bitmaps. Resizing reuses the surface. If Direct2D asks for a replacement target, the window rebuilds its drawing resources. The message loop blocks between events and uses a steady caret.
 
