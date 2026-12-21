@@ -101,7 +101,7 @@ pub(super) struct Canvas {
     write: IDWriteFactory,
     icons: HashMap<String, ID2D1Bitmap>,
     eye: ID2D1PathGeometry,
-    sheen: ID2D1LinearGradientBrush,
+    sheen: ID2D1Bitmap,
     surface: ID2D1HwndRenderTarget,
     brush: ID2D1SolidColorBrush,
     small: IDWriteTextFormat,
@@ -154,24 +154,7 @@ impl Canvas {
                 f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
                 Ok(f)
             };
-            let stops = surface.CreateGradientStopCollection(
-                &[
-                    D2D1_GRADIENT_STOP {
-                        position: 0.,
-                        color: color(0xffffff, 0.07),
-                    },
-                    D2D1_GRADIENT_STOP {
-                        position: 1.,
-                        color: color(0xffffff, 0.),
-                    },
-                ],
-                D2D1_GAMMA_2_2,
-                D2D1_EXTEND_MODE_CLAMP,
-            )?;
-            let mut props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES::default();
-            props.endPoint.X = 400.;
-            props.endPoint.Y = 240.;
-            let sheen = surface.CreateLinearGradientBrush(&props, None, &stops)?;
+            let sheen = sheen(&surface, dpi, size)?;
             surface.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             Ok(Self {
                 write: write.clone(),
@@ -192,6 +175,7 @@ impl Canvas {
         unsafe {
             self.surface.Resize(&size)?;
             self.surface.SetDpi(dpi, dpi);
+            self.sheen = sheen(&self.surface, dpi, size)?;
         }
         self.size = size;
         self.dpi = dpi;
@@ -744,8 +728,13 @@ impl Canvas {
             self.surface.BeginDraw();
             self.surface
                 .Clear(Some(&color(0x121215, if glass { 0.56 } else { 1. })));
-            self.surface
-                .FillRectangle(&rect(0., 0., WIDTH, ui.height), &self.sheen);
+            self.surface.DrawBitmap(
+                &self.sheen,
+                None,
+                1.,
+                D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                None,
+            );
         }
         let result = self.content(panel, ui, edit, focused);
         unsafe { self.surface.EndDraw(None, None) }?;
@@ -756,6 +745,43 @@ pub(super) fn pixels(dpi: f32, h: f32) -> D2D_SIZE_U {
     D2D_SIZE_U {
         width: (WIDTH * dpi / 96.).round() as u32,
         height: (h * dpi / 96.).round() as u32,
+    }
+}
+/// Diagonal white sheen, 7% at the top left fading out by (400, 240) DIPs.
+/// Baked with dither: as a gradient brush it spans ~17 levels of 8-bit alpha
+/// over ~500 px and shows as visible bands on the dark background.
+fn sheen_pixels(dpi: f32, size: D2D_SIZE_U) -> Vec<u8> {
+    let scale = 96. / dpi;
+    let mut out = Vec::with_capacity((size.width * size.height * 4) as usize);
+    for y in 0..size.height {
+        for x in 0..size.width {
+            let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+            let t = ((px * 400. + py * 240.) * scale / 217_600.).clamp(0., 1.);
+            // Interleaved gradient noise: even per-pixel threshold, no visible pattern.
+            let noise =
+                (52.982_918 * (0.067_110_56 * x as f32 + 0.005_837_15 * y as f32).fract()).fract();
+            let v = (255. * 0.07 * (1. - t) + noise).floor() as u8;
+            out.extend([v; 4]);
+        }
+    }
+    out
+}
+fn sheen(surface: &ID2D1HwndRenderTarget, dpi: f32, size: D2D_SIZE_U) -> Result<ID2D1Bitmap> {
+    let pixels = sheen_pixels(dpi, size);
+    unsafe {
+        surface.CreateBitmap(
+            size,
+            Some(pixels.as_ptr().cast()),
+            size.width * 4,
+            &D2D1_BITMAP_PROPERTIES {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: dpi,
+                dpiY: dpi,
+            },
+        )
     }
 }
 fn tile_pixels(img: &image::RgbaImage) -> Vec<u8> {
@@ -791,4 +817,26 @@ fn rounded_tiles_use_premultiplied_bgra() {
     let pixels = tile_pixels(&img);
     assert_eq!(&pixels[..4], &[0, 0, 0, 0]);
     assert_eq!(&pixels[2112..2116], &[0, 0, 255, 255]);
+}
+
+#[test]
+fn sheen_dither_averages_to_the_gradient() {
+    let size = D2D_SIZE_U {
+        width: 960,
+        height: 240,
+    };
+    let px = sheen_pixels(144., size);
+    let at = |x: u32, y: u32| px[((y * size.width + x) * 4) as usize] as f32;
+    // 16x16 blocks average to the exact gradient, within a tenth of a level.
+    for bx in [0, 200, 400, 560] {
+        let mean = (0..16)
+            .flat_map(|y| (0..16).map(move |x| (bx + x, 100 + y)))
+            .map(|(x, y)| at(x, y))
+            .sum::<f32>()
+            / 256.;
+        let t = (((bx as f32 + 8.) * 400. + 108. * 240.) / 1.5 / 217_600.).clamp(0., 1.);
+        assert!((mean - 255. * 0.07 * (1. - t)).abs() < 0.1, "{bx}: {mean}");
+    }
+    assert_eq!(at(959, 239), 0.);
+    assert!(px.chunks(4).all(|p| p[0] == p[3] && p[0] <= 18));
 }
