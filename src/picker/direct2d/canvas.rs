@@ -175,7 +175,9 @@ impl Canvas {
         unsafe {
             self.surface.Resize(&size)?;
             self.surface.SetDpi(dpi, dpi);
-            self.sheen = sheen(&self.surface, dpi, size)?;
+            if dpi != self.dpi || self.sheen.GetPixelSize().height < size.height {
+                self.sheen = sheen(&self.surface, dpi, size)?;
+            }
         }
         self.size = size;
         self.dpi = dpi;
@@ -766,7 +768,12 @@ fn sheen_pixels(dpi: f32, size: D2D_SIZE_U) -> Vec<u8> {
     }
     out
 }
+/// Baked at the tallest panel so search resizes reuse it; the target clips the rest.
 fn sheen(surface: &ID2D1HwndRenderTarget, dpi: f32, size: D2D_SIZE_U) -> Result<ID2D1Bitmap> {
+    let size = D2D_SIZE_U {
+        height: size.height.max(pixels(dpi, height(MAX_ROWS)).height),
+        ..size
+    };
     let pixels = sheen_pixels(dpi, size);
     unsafe {
         surface.CreateBitmap(
