@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 mod bench;
+mod hotkey;
 mod icons;
 mod log;
 mod matching;
@@ -124,7 +125,7 @@ fn serve(tray: &tray::Tray, vault: &Vault, mut next: Option<win::Target>) -> Res
     let mut picker: Option<picker::Picker> = None;
     let mut target: Option<(u64, win::Target)> = None;
     let mut seq = 0;
-    println!("Ready. {} to choose a login.", tray::SHORTCUT);
+    println!("Ready. {} to choose a login.", hotkey::Kind::AutoType.shortcut());
     loop {
         let event = if next.is_some() { Event::Open } else { tray.wait() };
         match event {

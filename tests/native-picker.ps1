@@ -157,6 +157,17 @@ try {
             Close {Send-TestMessage 0x10 0}
         }
     }
+    foreach($screen in 'Lock test','Shortcut settings'){
+        $line=$child.StandardError.ReadLineAsync().WaitAsync([TimeSpan]::FromSeconds(5)).GetAwaiter().GetResult()
+        if($line -notmatch '^0 flush '){throw "Missing $screen frame ($line)"}
+    }
+    $child.Refresh()
+    $window=$child.MainWindowHandle
+    $r=Get-TestRect $window
+    if([NativePickerTest]::GetDlgItem($window,1) -ne [IntPtr]::Zero){throw 'Shortcut recorder has a text input'}
+    Send-TestMessage 0x100 65
+    Send-TestMessage 0x100 46
+    Send-TestMessage 0x100 27
     if(!$child.WaitForExit(3000) -or $child.ExitCode -ne 0){throw 'Notice dismissal broke the tray loop'}
     Write-Output 'Passed repeated shortcut notices, Escape, Enter, Dismiss click, window close and tray lock.'
 } finally {

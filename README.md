@@ -9,7 +9,7 @@ The Bitwarden desktop app has its own auto-type preview, but it types the first 
 ## How it works
 
 1. BitTypeRS sits in the notification area and listens for the global shortcut.
-2. When you press **Ctrl+Shift+K**, it notes the window you were in: its title and its executable.
+2. When you press your Auto-Type shortcut (default **Ctrl+Shift+K**), it notes the active window’s title and executable.
 3. The picker lists the logins that match that window. Type to filter, or press **Ctrl+F** to search the whole vault.
 4. Pick a login and BitTypeRS returns focus to your window and types into it.
 
@@ -70,7 +70,13 @@ If the Bitwarden desktop app is installed, unlocked and has **Unlock with Window
 
 Otherwise BitTypeRS shows its own master password prompt and passes the password to `bw unlock --passwordenv` for that one CLI process, then forgets it. In the prompt, hold Tab to see the password while the key is down, or click the eye to show or hide it.
 
-KeePassXC registers Ctrl+Shift+K for its own auto-type. Close KeePassXC or change its shortcut, otherwise BitTypeRS refuses to start and says which shortcut is taken.
+### Change a shortcut
+
+Right-click the BitTypeRS tray icon and choose **Change Auto-Type shortcut** or **Change Lock shortcut**. Both work while the vault is locked. Press a combination with Ctrl, Alt or Win, then press Enter to save. Delete restores the default in the editor. Esc cancels. Windows saves your choices for your account, and the previous shortcut stays active if a replacement fails.
+
+If another app has the shortcut at startup, you can change it directly in the warning. Choose **Retry** after freeing the shortcut, or **To tray** to let BitTypeRS wait in the background. Opening the tray menu, unlocking Windows or waking the PC triggers a retry. BitTypeRS also checks every five minutes while a shortcut is unavailable and stops checking once both work.
+
+![Change a busy Auto-Type shortcut or wait in the tray](docs/notice.png)
 
 ## Locking
 
@@ -85,7 +91,7 @@ BitTypeRS uses its own CLI profile, separate from the Bitwarden desktop app, so 
 
 Without the desktop app it locks after 15 minutes without a fill, when Windows locks and when the PC sleeps. Ctrl+Alt+Shift+L or **Lock** in the tray menu always locks.
 
-Locking runs `bw lock` and forgets the login list and the per-app memory. The tray icon stays. The next Ctrl+Shift+K unlocks again, through the desktop app when it can, then opens the picker for the window you were in. **Quit** in the tray menu locks and exits.
+Locking runs `bw lock` and forgets the login list and the per-app memory. The tray icon stays. The next Auto-Type shortcut unlocks again, through the desktop app when it can, then opens the picker for the window you were in. **Quit** in the tray menu locks and exits.
 
 ## Performance
 

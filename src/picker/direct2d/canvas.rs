@@ -516,9 +516,7 @@ impl Canvas {
         }
         Ok(())
     }
-    fn notice(&self, n: &Notice) -> Result<()> {
-        let left = Notice::LEFT;
-        let visible = n.full.min(Notice::MAX);
+    fn warning_icon(&self) {
         unsafe {
             self.brush.SetColor(&color(WARNING, 1.));
             let ring = D2D1_ELLIPSE {
@@ -529,6 +527,68 @@ impl Canvas {
             self.surface.DrawEllipse(&ring, &self.brush, 1.6, None);
             self.box_at(rect(24., 24.5, 2., 7.), 1., WARNING, 1.);
             self.box_at(rect(23.8, 33., 2.4, 2.4), 1.2, WARNING, 1.);
+        }
+    }
+    fn shortcut(&self, r: &Recorder, focused: bool) -> Result<()> {
+        let name = r.kind.name();
+        let (heading, x, hint) = if r.retrying() {
+            self.warning_icon();
+            (
+                format!("{name} shortcut is already in use"),
+                46.,
+                "Press a new combination or leave BitTypeRS in the tray to retry automatically.",
+            )
+        } else {
+            (
+                format!("Change {name} shortcut"),
+                20.,
+                "Press a combination with Ctrl, Alt or Win, then save it.",
+            )
+        };
+        self.text(
+            &heading,
+            rect(x, 15., WIDTH - x - 20., 30.),
+            &self.large,
+            INK,
+            false,
+        )?;
+        self.text(
+            r.error.unwrap_or(hint),
+            rect(20., 48., 600., 26.),
+            &self.normal,
+            if r.error.is_some() { WARNING } else { MUTED },
+            false,
+        )?;
+        self.box_at(rect(18., 86., 604., 52.), 8., 0xffffff, 0.07);
+        if focused {
+            self.box_at(
+                rect(26., 136., 588., 2.),
+                1.,
+                if r.error.is_some() { WARNING } else { 0x8db6ff },
+                0.95,
+            );
+        }
+        let mut x = 30.;
+        for key in r.candidate.parts() {
+            let width = (self.measure(&key, &self.normal)? + 22.).max(32.);
+            let tile = rect(x, 97., width, 30.);
+            self.box_at(tile, 6., 0xffffff, 0.10);
+            self.text(&key, tile, &self.normal, INK, true)?;
+            x += width + 6.;
+        }
+        self.text(
+            "Press keys",
+            rect(516., 86., 106., 52.),
+            &self.small,
+            MUTED,
+            true,
+        )
+    }
+    fn notice(&self, n: &Notice) -> Result<()> {
+        let left = Notice::LEFT;
+        let visible = n.full.min(Notice::MAX);
+        self.warning_icon();
+        unsafe {
             self.text(
                 n.title,
                 rect(left, 15., Notice::WIDTH, 30.),
@@ -573,6 +633,14 @@ impl Canvas {
             }
         }
         let mut footer = match panel {
+            Panel::Shortcut(r) => {
+                self.shortcut(r, focused)?;
+                if r.kind.active() {
+                    format!("Current shortcut  ·  {}", r.kind.shortcut())
+                } else {
+                    format!("Retrying {} every 5 min", r.kind.shortcut())
+                }
+            }
             Panel::Notice(n) => {
                 self.notice(n)?;
                 "BitTypeRS".into()

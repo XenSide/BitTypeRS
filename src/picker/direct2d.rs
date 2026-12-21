@@ -2,6 +2,7 @@
 mod canvas;
 mod editor;
 use super::{FOOTER, HEADER, Incoming, MAX_ROWS, ROW, SECTION, View, WIDTH, bench, height, win};
+use crate::hotkey::{Kind, Shortcut};
 use crate::unlock::Ask;
 use canvas::{Canvas, Notice, pixels};
 use editor::Editor;
@@ -21,12 +22,53 @@ enum Panel {
     Picker(Box<View>),
     Unlock(Ask),
     Notice(Notice),
+    Shortcut(Recorder),
+}
+struct Recorder {
+    owner: HWND,
+    near: usize,
+    kind: Kind,
+    candidate: Shortcut,
+    error: Option<&'static str>,
+    invalid: bool,
+    waiting: bool,
+}
+impl Recorder {
+    const HEIGHT: f32 = 206.;
+    fn retrying(&self) -> bool {
+        !self.kind.active() && self.candidate == self.kind.shortcut()
+    }
+    fn capture(&mut self, mods: u32, key: u16) {
+        let result = Shortcut::from_key(mods, key);
+        self.invalid = result.is_err();
+        match result {
+            Ok(value) => {
+                self.candidate = value;
+                self.error = None;
+            }
+            Err(message) => self.error = Some(message),
+        }
+    }
+    fn save(&mut self) -> bool {
+        if self.invalid || bench::active() {
+            return false;
+        }
+        match crate::tray::change(self.owner, self.kind, self.candidate) {
+            Ok(()) => true,
+            Err(message) => {
+                self.error = Some(message);
+                false
+            }
+        }
+    }
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Action {
     Default,
     Field(&'static str),
     Unlock,
+    Save,
+    Reset,
     Cancel,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -34,6 +76,7 @@ enum Hit {
     #[default]
     None,
     Edit,
+    Recorder,
     Eye,
     Scope,
     Target,
@@ -71,6 +114,22 @@ impl Layout {
     fn update(&mut self, panel: &mut Panel) {
         self.buttons.clear();
         match panel {
+            Panel::Shortcut(r) => {
+                self.height = Recorder::HEIGHT;
+                self.button(
+                    if r.retrying() { "Retry" } else { "Save" },
+                    "Enter",
+                    106.,
+                    Action::Save,
+                );
+                self.button(
+                    if r.kind.active() { "Cancel" } else { "To tray" },
+                    "Esc",
+                    116.,
+                    Action::Cancel,
+                );
+                self.button("Default", "Del", 116., Action::Reset);
+            }
             Panel::Notice(n) => {
                 self.height = n.height();
                 self.button("Dismiss", "Esc", 116., Action::Cancel);
@@ -103,7 +162,13 @@ impl Layout {
         }
     }
     fn hit(&self, panel: &Panel, x: f32, y: f32) -> Hit {
-        if y < HEADER && !matches!(panel, Panel::Notice(_)) {
+        if matches!(panel, Panel::Shortcut(_))
+            && (18. ..622.).contains(&x)
+            && (86. ..138.).contains(&y)
+        {
+            return Hit::Recorder;
+        }
+        if y < HEADER && matches!(panel, Panel::Picker(_) | Panel::Unlock(_)) {
             let unlock = matches!(panel, Panel::Unlock(_));
             if !unlock && (485. ..630.).contains(&x) && (12. ..46.).contains(&y) {
                 return Hit::Scope;
@@ -256,6 +321,7 @@ fn center(hwnd: HWND, panel: &Panel) {
         Panel::Picker(v) => (v.aim.window, height(MAX_ROWS)),
         Panel::Unlock(ask) => (ask.window, HEADER + SECTION + FOOTER),
         Panel::Notice(n) => (n.window, n.height()),
+        Panel::Shortcut(r) => (r.near, Recorder::HEIGHT),
     };
     win::center(hwnd, near as HWND, h)
 }
@@ -268,6 +334,17 @@ pub(crate) fn unlock(ask: Ask) -> Result<()> {
 pub(crate) fn notice(title: &'static str, message: &str) -> Result<()> {
     run(Panel::Notice(Notice::new(title, message)?))
 }
+pub(crate) fn shortcut(owner: HWND, kind: Kind) -> Result<()> {
+    run(Panel::Shortcut(Recorder {
+        owner,
+        near: unsafe { GetForegroundWindow() } as usize,
+        kind,
+        candidate: kind.shortcut(),
+        error: None,
+        invalid: false,
+        waiting: !kind.active(),
+    }))
+}
 fn run(mut panel: Panel) -> Result<()> {
     unsafe {
         let started = std::time::Instant::now();
@@ -275,7 +352,7 @@ fn run(mut panel: Panel) -> Result<()> {
         let hwnd = window.0;
         let mut glass = style(hwnd);
         let mut editor = match panel {
-            Panel::Notice(_) => None,
+            Panel::Notice(_) | Panel::Shortcut(_) => None,
             _ => Some(Editor::new(hwnd, matches!(panel, Panel::Unlock(_)))?),
         };
         let focus = editor.as_ref().map_or(hwnd, |edit| edit.hwnd);
@@ -294,8 +371,18 @@ fn run(mut panel: Panel) -> Result<()> {
             && matches!(panel, Panel::Picker(_))
             && std::env::var_os("BITTYPERS_BENCH_MANUAL").is_none();
         loop {
-            if matches!(panel, Panel::Notice(_)) && crate::tray::interrupt_notice() {
+            if editor.is_none() && crate::tray::interrupt_notice() {
                 break;
+            }
+            if let Panel::Shortcut(r) = &mut panel
+                && r.waiting
+                && r.kind.active()
+            {
+                if r.candidate == r.kind.shortcut() {
+                    break;
+                }
+                r.waiting = false;
+                redraw = true;
             }
             if let (Panel::Picker(v), Some(edit)) = (&mut panel, &mut editor) {
                 match v.receive() {
@@ -380,7 +467,7 @@ fn run(mut panel: Panel) -> Result<()> {
                     if bench::active() {
                         let seq = match &panel {
                             Panel::Picker(v) => v.aim.seq,
-                            Panel::Unlock(_) | Panel::Notice(_) => 0,
+                            _ => 0,
                         };
                         bench::presented(hwnd, seq);
                         if automatic && seq != 0 {
@@ -404,7 +491,7 @@ fn run(mut panel: Panel) -> Result<()> {
             let mut m = MSG::default();
             let status = GetMessageW(&mut m, null_mut(), 0, 0);
             if status <= 0 {
-                if status == 0 && matches!(panel, Panel::Notice(_)) {
+                if status == 0 && editor.is_none() {
                     PostQuitMessage(m.wParam as i32);
                 }
                 break;
@@ -475,6 +562,21 @@ fn run(mut panel: Panel) -> Result<()> {
             let mut action = None;
             let mut handled = true;
             match m.message {
+                WM_KEYDOWN | WM_SYSKEYDOWN if let Panel::Shortcut(r) = &mut panel => {
+                    if !bench::active() && GetForegroundWindow() != hwnd {
+                        continue;
+                    }
+                    let mods = Shortcut::held();
+                    match m.wParam as u16 {
+                        VK_ESCAPE => break,
+                        VK_F4 if mods & MOD_ALT != 0 => break,
+                        VK_RETURN if mods == 0 => action = Some(Action::Save),
+                        VK_DELETE if mods == 0 => action = Some(Action::Reset),
+                        VK_CONTROL | VK_MENU | VK_SHIFT | VK_LWIN | VK_RWIN => continue,
+                        key => r.capture(mods, key),
+                    }
+                    redraw = true;
+                }
                 WM_KEYDOWN | WM_CHAR | WM_DEADCHAR | WM_IME_COMPOSITION => {
                     if (!bench::active() && GetForegroundWindow() != hwnd) || automatic {
                         continue;
@@ -566,12 +668,19 @@ fn run(mut panel: Panel) -> Result<()> {
                         }
                         let cursor = match hit {
                             Hit::Edit => IDC_IBEAM,
-                            Hit::Action(_) | Hit::Eye | Hit::Scope | Hit::Row(_) => IDC_HAND,
+                            Hit::Action(_)
+                            | Hit::Eye
+                            | Hit::Scope
+                            | Hit::Row(_)
+                            | Hit::Recorder => IDC_HAND,
                             _ => IDC_ARROW,
                         };
                         SetCursor(LoadCursorW(null_mut(), cursor));
                     } else {
                         match (hit, &mut editor) {
+                            (Hit::Recorder, _) => {
+                                SetFocus(hwnd);
+                            }
                             (Hit::Edit, Some(edit)) => {
                                 SetFocus(edit.hwnd);
                                 if m.message == WM_LBUTTONDBLCLK {
@@ -647,6 +756,17 @@ fn run(mut panel: Panel) -> Result<()> {
             if action == Some(Action::Cancel) {
                 break;
             }
+            if let Panel::Shortcut(r) = &mut panel {
+                match action {
+                    Some(Action::Save) if r.save() => break,
+                    Some(Action::Reset) => {
+                        r.candidate = r.kind.default_key();
+                        r.error = None;
+                        r.invalid = false;
+                    }
+                    _ => {}
+                }
+            }
             if let (Some(a), Some(edit)) = (action, &mut editor) {
                 match (&mut panel, a) {
                     (Panel::Unlock(_), Action::Unlock) if edit.submit() => break,
@@ -674,7 +794,7 @@ mod tests {
     #[test]
     fn notice_has_only_a_dismiss_button_and_wraps_to_fit() {
         let short = Notice::new("Startup", "One line").unwrap();
-        let warning = Notice::new("Startup", &crate::tray::shortcut_conflict()).unwrap();
+        let warning = Notice::new("Startup", &"Long message ".repeat(12)).unwrap();
         assert!(warning.height() > short.height());
         let mut panel = Panel::Notice(warning);
         let mut ui = Layout::default();
