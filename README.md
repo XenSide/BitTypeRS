@@ -68,7 +68,7 @@ On the first install the script signs you in to the CLI in its own console, incl
 
 If the Bitwarden desktop app is installed, unlocked and has **Unlock with Windows Hello** turned on, BitTypeRS unlocks through it: Windows Hello asks for your fingerprint, face or PIN and the desktop app hands the key over its local IPC, the same way `bw unlock` does without a password. Bitwarden only shares the key after that Windows Hello check, so there is no fully silent hand-off.
 
-Otherwise BitTypeRS shows its own master password prompt and passes the password to `bw unlock --passwordenv` for that one CLI process, then forgets it. In the prompt, hold Tab to see the password while the key is down, or click the eye to show or hide it.
+Otherwise BitTypeRS shows its own master password prompt and passes the password to one `bw unlock` process, then forgets it. If the CLI already asked the desktop app and got no key, that same process takes the password over a pipe; otherwise a new one gets it through `--passwordenv`. In the prompt, hold Tab to see the password while the key is down, or click the eye to show or hide it.
 
 ### Shared unlock (experimental)
 

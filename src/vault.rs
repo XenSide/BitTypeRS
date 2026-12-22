@@ -1,14 +1,12 @@
 use crate::sequence::{Action, DEFAULT};
 use regex::RegexBuilder;
 use std::os::windows::{io::AsRawHandle, process::CommandExt};
-use windows_sys::Win32::{
-    Foundation::CloseHandle,
-    System::Threading::{CREATE_NO_WINDOW, OpenProcess, PROCESS_TERMINATE, TerminateProcess},
-};
+use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 use serde::Deserialize;
 use std::{
+    io::{Read, Write},
     path::PathBuf,
-    process::{Child, Command, Output, Stdio},
+    process::{Child, ChildStderr, Command, Output, Stdio},
 };
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -210,6 +208,36 @@ fn run(command: &mut Command) -> std::io::Result<Output> {
     start(command.stdout(Stdio::piped()))?.wait_with_output()
 }
 
+/// A `bw unlock` that got no key from the desktop app and now waits at its own password
+/// prompt. Answering it saves a second Node.js start. Dropping it closes the process.
+struct Prompt {
+    child: Child,
+    stderr: ChildStderr,
+}
+impl Prompt {
+    fn answer(mut self, password: &str) -> std::io::Result<Output> {
+        let mut line = Zeroizing::new(Vec::with_capacity(password.len() + 1));
+        line.extend_from_slice(password.as_bytes());
+        line.push(b'\n');
+        // Borrowed, so the pipe stays open: the CLI gives up when its input ends.
+        self.child.stdin.as_mut().ok_or(std::io::ErrorKind::BrokenPipe)?.write_all(&line)?;
+        let (mut stdout, mut stderr) = (Vec::with_capacity(256), Vec::new());
+        self.stderr.read_to_end(&mut stderr)?;
+        self.child.stdout.as_mut().ok_or(std::io::ErrorKind::BrokenPipe)?.read_to_end(&mut stdout)?;
+        Ok(Output { status: self.child.wait()?, stdout, stderr })
+    }
+}
+impl Drop for Prompt {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+enum Unlock {
+    Key(Zeroizing<Vec<u8>>),
+    Prompt(Prompt),
+}
+
 impl Vault {
     fn command(&self) -> Command {
         let mut c = Command::new(self.base.join("bw.exe"));
@@ -275,7 +303,13 @@ impl Vault {
         v.user = account.user;
         let host = uri.host_str().unwrap_or_default().to_owned();
         let mut problem = String::new();
-        let mut desktop = v.unlock_with_desktop();
+        let mut prompt = None;
+        let mut desktop = None;
+        match v.unlock_with_desktop() {
+            Some(Unlock::Key(key)) => desktop = Some(key),
+            Some(Unlock::Prompt(waiting)) => prompt = Some(waiting),
+            None => {}
+        }
         let session = loop {
             if let Some(key) = desktop.take() {
                 break key;
@@ -283,14 +317,18 @@ impl Vault {
             // An empty error means the user cancelled; the caller shows nothing.
             let password = crate::unlock::ask(&account.email, &host, &problem)?.ok_or_else(String::new)?;
             let started = std::time::Instant::now();
-            let out = run(v
-                .command()
-                .args(["unlock", "--raw", "--nointeraction", "--passwordenv", "BITTYPERS_PASSWORD"])
-                .env("BITTYPERS_PASSWORD", password.as_str())
-                .creation_flags(CREATE_NO_WINDOW)
-                .stdin(Stdio::null())
-                .stderr(Stdio::piped()))
-                .map_err(|_| "Cannot start bw.exe beside bittypers.exe")?;
+            // The first try goes to the CLI already waiting at its prompt, if there is one.
+            let out = match prompt.take().map(|p| p.answer(&password)) {
+                Some(Ok(out)) => out,
+                _ => run(v
+                    .command()
+                    .args(["unlock", "--raw", "--nointeraction", "--passwordenv", "BITTYPERS_PASSWORD"])
+                    .env("BITTYPERS_PASSWORD", password.as_str())
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .stdin(Stdio::null())
+                    .stderr(Stdio::piped()))
+                    .map_err(|_| "Cannot start bw.exe beside bittypers.exe")?,
+            };
             crate::log::line(&format!("bw unlock with password {} in {} ms", out.status, started.elapsed().as_millis()));
             let data = Zeroizing::new(out.stdout);
             if out.status.success() {
@@ -303,7 +341,11 @@ impl Vault {
                     "Wrong master password. Try again.".into()
                 }
                 "" => "Unlock failed. Try again.".into(),
-                r => r.lines().next().unwrap_or(r).chars().take(90).collect(),
+                // Last line: a prompt answered over the pipe leaves its own text before it.
+                r => match r.lines().last() {
+                    Some(l) if !l.contains('\x1b') => l.chars().take(90).collect(),
+                    _ => "Unlock failed. Try again.".into(),
+                },
             };
         };
         let key = std::str::from_utf8(&session)
@@ -327,8 +369,8 @@ impl Vault {
     /// Skipped when the desktop app is not running or has Windows Hello unlock off, since
     /// the attempt then only costs about two seconds before the password prompt.
     /// When the desktop declines anyway, the CLI falls back to its own password prompt;
-    /// that prompt is the signal to stop and show ours.
-    fn unlock_with_desktop(&self) -> Option<Zeroizing<Vec<u8>>> {
+    /// that prompt is the signal to show ours, and the same process then takes the password.
+    fn unlock_with_desktop(&self) -> Option<Unlock> {
         let local = std::env::var_os("LOCALAPPDATA")?;
         if !PathBuf::from(local).join(r"Programs\Bitwarden\desktop_proxy.exe").is_file() {
             return None;
@@ -339,6 +381,10 @@ impl Vault {
             crate::log::line("desktop unlock skipped: desktop app closed or Windows Hello unlock off");
             return None;
         }
+        self.unlock_or_prompt()
+    }
+    /// Runs `bw unlock` until it has a key or stands at its password prompt.
+    fn unlock_or_prompt(&self) -> Option<Unlock> {
         let started = std::time::Instant::now();
         let mut child = start(
             self.command()
@@ -350,31 +396,20 @@ impl Vault {
                 .stderr(Stdio::piped()),
         )
         .ok()?;
-        let pid = child.id();
         let mut stderr = child.stderr.take()?;
-        let watcher = std::thread::spawn(move || {
-            let mut seen = Vec::new();
-            let mut buffer = [0; 256];
-            while let Ok(n @ 1..) = std::io::Read::read(&mut stderr, &mut buffer) {
-                seen.extend_from_slice(&buffer[..n]);
-                if seen.windows(15).any(|w| w == b"Master password") {
-                    // Event-driven: the CLI printed its prompt, so the desktop said no.
-                    unsafe {
-                        let process = OpenProcess(PROCESS_TERMINATE, 0, pid);
-                        if !process.is_null() {
-                            TerminateProcess(process, 1);
-                            CloseHandle(process);
-                        }
-                    }
-                    return;
-                }
+        let mut seen = Vec::new();
+        let mut buffer = [0; 256];
+        while let Ok(n @ 1..) = stderr.read(&mut buffer) {
+            seen.extend_from_slice(&buffer[..n]);
+            if seen.windows(15).any(|w| w == b"Master password") {
+                crate::log::line(&format!("desktop unlock declined in {} ms", started.elapsed().as_millis()));
+                return Some(Unlock::Prompt(Prompt { child, stderr }));
             }
-        });
+        }
         let out = child.wait_with_output().ok()?;
-        let _ = watcher.join();
         crate::log::line(&format!("desktop unlock {} in {} ms", out.status, started.elapsed().as_millis()));
         let key = Zeroizing::new(out.stdout);
-        out.status.success().then_some(key)
+        out.status.success().then_some(Unlock::Key(key))
     }
     /// The Bitwarden desktop app's vault timeout for this account, when it has one.
     pub fn lock_policy(&self) -> crate::tray::Policy {
@@ -520,6 +555,37 @@ mod tests {
         assert_eq!(entries[0].folder, "Games");
         // Two serial calls take at least 800 ms; parallel ones about 400 ms.
         assert!(elapsed < std::time::Duration::from_millis(700), "list took {elapsed:?}");
+    }
+
+    /// The CLI that asked the desktop app must take the password itself: a second start
+    /// costs about a second, and several on a busy PC.
+    #[test]
+    fn one_cli_start_takes_the_password() {
+        let examples = std::env::current_exe().unwrap().parent().unwrap().parent().unwrap().join("examples");
+        let dir = std::env::temp_dir().join(format!("bittypers-prompt-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::copy(examples.join("fake_bw.exe"), dir.join("bw.exe")).unwrap();
+        let vault = Vault {
+            base: dir.clone(),
+            data: dir.clone(),
+            server: String::new(),
+            user: "u1".into(),
+            session: Zeroizing::default(),
+            demo: false,
+        };
+        let prompt = || match vault.unlock_or_prompt() {
+            Some(Unlock::Prompt(p)) => p,
+            _ => panic!("expected the password prompt"),
+        };
+        let good = prompt().answer("p@ss wörd€").unwrap();
+        assert!(good.status.success());
+        assert_eq!(good.stdout, "A".repeat(88).as_bytes());
+        let bad = prompt().answer("wrong").unwrap();
+        assert!(!bad.status.success());
+        assert!(String::from_utf8_lossy(&bad.stderr).contains("decryption operation failed"));
+        // Cancelling drops the prompt, which must end the process and free its exe.
+        drop(prompt());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

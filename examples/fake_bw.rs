@@ -17,6 +17,17 @@ fn main() {
         ["list", "items"] => {
             r#"[{"id":"1","name":"Steam","folderId":"f1","login":{"username":"player@example.test","password":"x","uris":[{"uri":"https://store.steampowered.com"}]}}]"#
         }
+        // Without --passwordenv, prompt like the CLI does when the desktop app declines.
+        ["unlock"] if !args.iter().any(|a| a == "--passwordenv") => {
+            eprint!("? Master password: [input is hidden] ");
+            let mut line = String::new();
+            let _ = std::io::stdin().read_line(&mut line);
+            if line != "p@ss wörd€\n" {
+                eprintln!("\nCryptography error, The decryption operation failed");
+                std::process::exit(1);
+            }
+            return print!("{}", "A".repeat(88));
+        }
         ["unlock", ..] => return print!("{}", "A".repeat(88)),
         ["sync"] | ["lock"] => return,
         _ => std::process::exit(2),

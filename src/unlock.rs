@@ -1,7 +1,8 @@
 //! Master password prompt, in a child process like the picker (`bittypers --unlock`).
 //! A console prompt fails when Windows hands new consoles to Windows Terminal: the window
 //! never shows and the CLI reads end-of-file. The password goes back to the parent over
-//! a pipe, and from there to `bw unlock --passwordenv` in that one child's environment.
+//! a pipe, and from there to the `bw unlock` already waiting at its prompt, or to a new
+//! `bw unlock --passwordenv` in that one child's environment.
 use serde::{Deserialize, Serialize};
 use std::{
     io::{BufRead, BufReader, Write},
