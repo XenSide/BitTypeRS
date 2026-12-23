@@ -61,6 +61,17 @@ pub struct Entry {
     pub host: Option<String>,
     pub totp: bool,
 }
+impl Entry {
+    /// Whether the picker can type this single field. Missing passwords only show when resolving.
+    pub fn offers(&self, field: &str) -> bool {
+        match field {
+            "{USERNAME}" => !self.user.is_empty(),
+            "{TOTP}" => self.totp,
+            "{URL}" => !self.url.is_empty(),
+            _ => true,
+        }
+    }
+}
 
 pub fn association(rule: &str, title: &str) -> bool {
     if rule.is_empty() || rule.len() > 512 {
@@ -590,6 +601,15 @@ mod tests {
         // Cancelling drops the prompt, which must end the process and free its exe.
         drop(prompt());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn missing_fields_are_not_offered() {
+        let mut e = demo_entries().unwrap().into_iter().find(|e| !e.totp && !e.url.is_empty()).unwrap();
+        let offered = |e: &Entry| ["{USERNAME}", "{PASSWORD}", "{TOTP}", "{URL}"].map(|f| e.offers(f));
+        assert_eq!(offered(&e), [true, true, false, true]);
+        (e.totp, e.user, e.url) = (true, String::new(), String::new());
+        assert_eq!(offered(&e), [false, true, true, false]);
     }
 
     #[test]

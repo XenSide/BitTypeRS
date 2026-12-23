@@ -19,7 +19,7 @@ The Bitwarden desktop app has its own auto-type preview, but it types the first 
 | --- | --- |
 | Enter or double-click | Type the login's sequence (by default username, Tab, password, Enter) |
 | Ctrl+1 / Ctrl+2 / Ctrl+3 | Type only the username, the password, or the current TOTP code |
-| Ctrl+4 | Type only the URL |
+| Ctrl+4 | Type only the URL. Ctrl+1, Ctrl+3 and Ctrl+4 do nothing when the login has no such field |
 | Up, Down, Page Up, Page Down | Move the selection |
 | Ctrl+F | Switch between matching logins and the whole vault |
 | Esc | Clear the search, then close the picker |

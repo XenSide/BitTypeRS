@@ -150,11 +150,11 @@ impl Layout {
                 self.offset = self.offset.min(self.list.len().saturating_sub(MAX_ROWS));
                 if let Some(&i) = self.list.get(v.selected) {
                     self.button("Type", "Enter", 100., Action::Default);
-                    if v.entries[i].totp {
+                    if v.entries[i].offers("{TOTP}") {
                         self.button("TOTP", "Ctrl 3", 102., Action::Field("{TOTP}"))
                     }
                     self.button("Password", "Ctrl 2", 128., Action::Field("{PASSWORD}"));
-                    if !v.entries[i].user.is_empty() {
+                    if v.entries[i].offers("{USERNAME}") {
                         self.button("User", "Ctrl 1", 100., Action::Field("{USERNAME}"))
                     }
                 }
@@ -777,8 +777,11 @@ fn run(mut panel: Panel) -> Result<()> {
                             } else {
                                 None
                             };
-                            v.submit(i, field);
-                            edit.clear();
+                            // A shortcut for a field this login lacks leaves the picker open.
+                            if field.is_none_or(|f| v.entries[i].offers(f)) {
+                                v.submit(i, field);
+                                edit.clear();
+                            }
                         }
                     }
                     _ => {}
