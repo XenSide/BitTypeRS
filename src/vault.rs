@@ -460,6 +460,10 @@ impl Vault {
             password: Zeroizing::default(),
             totp: Zeroizing::default(),
         };
+        // `bw get totp` only exits with 1 here, like any other failure, so say it before asking.
+        if actions.contains(&Action::Totp) && !e.totp {
+            return Err("No TOTP code is saved for this login.".into());
+        }
         if actions.contains(&Action::Password) {
             if self.demo {
                 values.password.push_str(match e.id.as_str() {
@@ -586,6 +590,22 @@ mod tests {
         // Cancelling drops the prompt, which must end the process and free its exe.
         drop(prompt());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_login_without_totp_says_so() {
+        let vault = Vault {
+            base: PathBuf::new(),
+            data: PathBuf::new(),
+            server: String::new(),
+            user: String::new(),
+            session: Zeroizing::default(),
+            demo: true,
+        };
+        let entries = demo_entries().unwrap();
+        let resolve = |totp| vault.resolve(entries.iter().find(|e| e.totp == totp).unwrap(), &[Action::Password, Action::Totp]);
+        assert_eq!(resolve(false).err().unwrap(), "No TOTP code is saved for this login.");
+        assert_eq!(resolve(true).unwrap().totp.as_str(), "123456");
     }
 
     #[test]
